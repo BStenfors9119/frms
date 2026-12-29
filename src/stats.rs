@@ -182,7 +182,9 @@ fn read_usage() -> Option<ClaudeStats> {
     let token = creds["claudeAiOauth"]["accessToken"].as_str()?.to_string();
 
     // Call the API via curl (avoids needing a Rust HTTPS client dependency)
-    let output = std::process::Command::new("curl")
+    let (prog, lead) = crate::port::spawn::host("curl");
+    let output = std::process::Command::new(&prog)
+        .args(&lead)
         .args([
             "-sf",                                       // silent + fail on HTTP error
             "-H", &format!("Authorization: Bearer {token}"),

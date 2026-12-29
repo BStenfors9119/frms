@@ -54,7 +54,9 @@ impl Clipboard for Sys {
 async fn read_with(prog: &str, args: &[&str]) -> Option<String> {
     use tokio::io::AsyncReadExt;
 
-    let mut child = tokio::process::Command::new(prog)
+    let (hprog, lead) = crate::port::spawn::host(prog);
+    let mut child = tokio::process::Command::new(&hprog)
+        .args(&lead)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -84,7 +86,9 @@ async fn read_with(prog: &str, args: &[&str]) -> Option<String> {
 async fn write_with(prog: &str, args: &[&str], text: &str) -> bool {
     use tokio::io::AsyncWriteExt;
 
-    let child = tokio::process::Command::new(prog)
+    let (hprog, lead) = crate::port::spawn::host(prog);
+    let child = tokio::process::Command::new(&hprog)
+        .args(&lead)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

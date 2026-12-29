@@ -49,7 +49,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Shift+L",        "Find in terminal"),
     ("Ctrl+Shift+E",        "File browser"),
     ("Ctrl+Shift+F",        "Full-screen toolbox"),
-    ("Ctrl+Shift+N",        "Selection \u{2192} note"),
+    ("Ctrl+Shift+N",        "New note (T / S picks type)"),
     ("Ctrl+Shift+C / V",    "Terminal copy / paste"),
     ("Ctrl+1\u{2026}9",     "Jump to session"),
     ("Ctrl+Shift+1\u{2026}9", "Jump to agent"),

@@ -1,54 +1,52 @@
-# frms — Terminal IDE
+# frms
 
-A minimal, tmux-based terminal IDE using vim for editing and Claude Code for AI assistance.
+A cross-platform desktop IDE built with **Rust** and **[Iced](https://iced.rs)** — no Electron, no web runtime, no tmux. The file browser, editor, and AI agent panes are all first-class native Iced widgets.
 
-## Layout
+> **Pre-release / internal-evaluation software.** frms is distributed under a
+> Non-Disclosure & Evaluation Agreement and requires acceptance of that
+> agreement on first launch. See [`_docs/NDA.md`](_docs/NDA.md).
 
-```
-┌──────────┬──────────────────────────────┬──────────┐  ← 70% height
-│  netrw   │           vim                │  shell   │
-│  (20%)   │           (60%)              │  (20%)   │
-├──────────┴──────────────────────────────┴──────────┤  ← 30% height
-│         claude code          │      claude code    │
-│            (50%)             │         (50%)       │
-└──────────────────────────────┴─────────────────────┘
-```
+## Features
+
+- **Native UI** — the entire interface is drawn with Iced 0.13; no embedded browser.
+- **File browser** — navigate your project and open files in the editor.
+- **Editor** — monospace code editor with syntax highlighting.
+- **AI agent panes** — embedded AI sessions for AI-assisted development, driven by a local AI CLI you choose: Claude Code (`claude`), Devin/Windsurf (`devin`), or the Gemini CLI (`gemini`). Optional — panes fall back to a shell when none is installed.
+- **Session layouts** — switch between a file-browser + editor + dual-agent layout and an editor-focused layout via tabs under the header.
 
 ## Requirements
 
-- `tmux`
-- `vim`
-- `claude` CLI — [Claude Code](https://claude.ai/code) (optional; falls back to a shell)
+- A recent stable **Rust** toolchain (to build from source).
+- An AI CLI for the agent panes (optional; panes fall back to a shell without one): [Claude Code](https://claude.ai/code) (`claude`), Devin/Windsurf (`devin`), or the Gemini CLI (`gemini`).
 
-## Quick Start
+## Build & Run
 
 ```bash
-git clone <repo-url> frms
-cd frms
-./setup.sh
+cargo build            # compile
+cargo run              # run the IDE
+cargo build --release  # optimised binary → target/release/frms
 ```
 
-`setup.sh` will:
-1. Link `tmux.conf` to `~/.tmux.conf` (backs up any existing config).
-2. Create a tmux session named `ide` with the layout above.
-3. Attach to the session.
+Windows users can install the packaged release via the Windows Package Manager:
 
-If the `ide` session already exists, it attaches directly without rebuilding the layout.
+```powershell
+winget install SodaPopSystems.frms
+```
 
-## Key Bindings
+## Layout
 
-| Key | Action |
-|-----|--------|
-| `Ctrl-a` | Prefix (replaces default `Ctrl-b`) |
-| `prefix r` | Reload tmux config |
-| `prefix h/j/k/l` | Move between panes (vim-style) |
-| `prefix H/J/K/L` | Resize pane |
-| `prefix \|` | Split pane vertically |
-| `prefix -` | Split pane horizontally |
-| `prefix c` | New window in current path |
+The default session is a two-row layout: a file browser (top-left) and editor
+(top-middle) over two AI agent panes (bottom), all in resizable Iced panes. A
+second layout gives the editor the full top row over the two agent panes.
+Layouts are selectable as tabs beneath the header.
 
-## Customization
+## Privacy
 
-- **Layout**: edit the pane-splitting section in `setup.sh`.
-- **Key bindings / colors**: edit `tmux.conf`.
-- **Startup commands**: change the `tmux send-keys` lines in `setup.sh` to launch different tools per pane.
+frms sends anonymous install/open telemetry by default; this can be turned off
+in **Settings → Privacy**. See the privacy policy linked from the application
+and the package listing for details on what is collected and how it is handled.
+
+## License
+
+Proprietary. Use is governed by the Non-Disclosure & Evaluation Agreement in
+[`_docs/NDA.md`](_docs/NDA.md).

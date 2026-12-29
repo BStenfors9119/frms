@@ -1,0 +1,15 @@
+/* user/user.css — styles only for the user object's screens (the login card). */
+
+.user-login { display: grid; place-items: center; min-height: 100vh; padding: 24px; }
+.user-login-card {
+  width: 100%; max-width: 340px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 18px; padding: 28px 22px; text-align: center;
+}
+.user-login-title { margin: 0; letter-spacing: 0.2em; font-size: 26px; }
+.user-login-sub { margin: 6px 0 22px; color: var(--muted); font-size: 13px; }
+.user-login-input {
+  width: 100%; background: var(--surface-2); border: 1px solid var(--border);
+  color: var(--text); border-radius: 12px; padding: 12px 14px; font-size: 15px; margin-bottom: 14px;
+}
+.user-login-input:focus { outline: none; border-color: var(--primary); }
+.user-login-error { color: var(--danger); font-size: 13px; margin: 0 0 14px; }

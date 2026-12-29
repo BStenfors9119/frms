@@ -48,6 +48,10 @@ pub struct Prefs {
     /// Agent" shortcut launches this tool, and the "+ Agent" picker lists it
     /// first. Chosen in the Profile tab; defaults to Claude Code.
     pub default_tool:        crate::agent::AiTool,
+    /// User-defined AI CLIs added through the "+ Add tool" editor — the source of
+    /// truth, registered into the live [`crate::agent`] registry at launch so
+    /// they behave like the built-in tools. Empty for a user who adds none.
+    pub custom_tools:        Vec<crate::agent::CustomToolDef>,
     /// When true, the "+ Agent" picker hides tools that aren't on `PATH`, so the
     /// user only sees CLIs they actually have installed. Off by default (all
     /// presets shown); flipping it on is the opt-in PATH auto-detect. Falls back
@@ -108,7 +112,36 @@ pub struct Prefs {
     /// while frms isn't the window the user is looking at. On by default; the
     /// Profile tab's Notifications toggle is the opt-out.
     pub notifications:          bool,
+    /// The move-highlight — the flash on a tab a keyboard shortcut just slid to
+    /// a new slot (Alt+←/→ for projects, Alt+Shift+←/→ for agents). These four
+    /// tune how loud it is, all from the Profile tab, since taste varies a lot:
+    /// overall strength (how bright/opaque the lit tab gets), 0..1.
+    pub flash_brightness:       f32,
+    /// Flair: size of the glow halo around a flashing tab, 0..1.
+    pub flash_width:            f32,
+    /// How long the flash pulses before it fades out, in seconds.
+    pub flash_seconds:          f32,
+    /// Flash color; `None` follows the theme's active ("you are here") color.
+    pub flash_color:            Option<Color>,
+    /// Fill color of a note pinned to the current project in the Notes list.
+    /// `None` follows the theme's `primary` — the palette's most-present shade.
+    /// A pick in the Profile tab overrides it for every theme.
+    pub note_pinned_color:      Option<Color>,
+    /// Fill color of a global note (shown in every project) in the Notes list.
+    /// `None` follows the theme's `tertiary` — the palette's faintest shade, so
+    /// out of the box a global note reads as the quieter sibling of a pinned one.
+    /// A pick in the Profile tab overrides it for every theme.
+    pub note_global_color:      Option<Color>,
 }
+
+/// Defaults for the move-highlight, deliberately on the calm side — the flash
+/// is a nudge, not a klaxon — and all turned up or down in the Profile tab.
+pub const FLASH_BRIGHTNESS_DEFAULT: f32 = 0.55;
+pub const FLASH_WIDTH_DEFAULT:      f32 = 0.45;
+pub const FLASH_SECONDS_DEFAULT:    f32 = 2.0;
+/// Range the Profile-tab pulse-length slider spans.
+pub const FLASH_SECONDS_MIN: f32 = 0.5;
+pub const FLASH_SECONDS_MAX: f32 = 5.0;
 
 /// The Profile-tab colors set with the color picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +150,12 @@ pub enum PickedColor {
     Accent,
     /// [`Prefs::active_color`].
     Active,
+    /// [`Prefs::flash_color`].
+    Flash,
+    /// [`Prefs::note_pinned_color`].
+    NotePinned,
+    /// [`Prefs::note_global_color`].
+    NoteGlobal,
 }
 
 /// True when a container tool frms knows how to re-enter is installed. Only
@@ -152,6 +191,7 @@ impl Default for Prefs {
             accent_tint:         crate::ui::buttons::ACCENT_TINT,
             active_color:        None,
             default_tool:       crate::agent::AiTool::default(),
+            custom_tools:       Vec::new(),
             filter_tools_to_installed: false,
             chat_access:         crate::chat_api::ChatAccess::default(),
             ls_flags:            String::new(),
@@ -164,6 +204,12 @@ impl Default for Prefs {
             bookstack_shelf:        DEFAULT_BOOKSTACK_SHELF.to_string(),
             show_line_numbers:      false,
             notifications:          true,
+            flash_brightness:       FLASH_BRIGHTNESS_DEFAULT,
+            flash_width:            FLASH_WIDTH_DEFAULT,
+            flash_seconds:          FLASH_SECONDS_DEFAULT,
+            flash_color:            None,
+            note_pinned_color:      None,
+            note_global_color:      None,
         }
     }
 }
@@ -207,13 +253,84 @@ fn prefs_path() -> Option<PathBuf> {
     Some(crate::port::dirs::config()?.join("prefs.json"))
 }
 
+/// Read the `custom_tools` array from a loaded prefs document into owned
+/// [`CustomToolDef`]s. Entries missing a label or binary are skipped (there's
+/// nothing to launch); a missing `models` array just yields no extra models (the
+/// implicit `Default` is added at registration). Lenient by design — a
+/// hand-edited or older prefs file should degrade, not wipe the whole load.
+fn parse_custom_tools(v: &Value) -> Vec<crate::agent::CustomToolDef> {
+    use crate::agent::{CustomModelDef, CustomToolDef, slugify};
+    let Some(arr) = v.get("custom_tools").and_then(Value::as_array) else { return Vec::new(); };
+    let mut out = Vec::new();
+    for t in arr {
+        let str_at = |k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let label  = str_at("label");
+        let binary = str_at("binary");
+        if label.is_empty() || binary.is_empty() {
+            continue;
+        }
+        let mut token = str_at("token");
+        if token.is_empty() {
+            token = slugify(&label);
+        }
+        let models = t.get("models").and_then(Value::as_array).map(|ms| {
+            ms.iter().filter_map(|m| {
+                let ml = m.get("label").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let arg = m.get("cli_arg").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                if ml.is_empty() {
+                    return None;
+                }
+                let mut mtok = m.get("token").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                if mtok.is_empty() {
+                    mtok = slugify(&ml);
+                }
+                Some(CustomModelDef { label: ml, token: mtok, cli_arg: arg })
+            }).collect()
+        }).unwrap_or_default();
+        out.push(CustomToolDef {
+            label,
+            token,
+            binary,
+            install_command: str_at("install_command"),
+            login_hint:      str_at("login_hint"),
+            models,
+        });
+    }
+    out
+}
+
+/// Serialise custom tools back to the JSON shape [`parse_custom_tools`] reads.
+fn custom_tools_json(tools: &[crate::agent::CustomToolDef]) -> Value {
+    Value::Array(tools.iter().map(|t| json!({
+        "label":           t.label,
+        "token":           t.token,
+        "binary":          t.binary,
+        "install_command": t.install_command,
+        "login_hint":      t.login_hint,
+        "models": t.models.iter().map(|m| json!({
+            "label":   m.label,
+            "token":   m.token,
+            "cli_arg": m.cli_arg,
+        })).collect::<Vec<_>>(),
+    })).collect())
+}
+
 impl Prefs {
     pub fn load() -> Self {
         let Some(path)  = prefs_path()                               else { return Self::default(); };
         let Ok(bytes)   = std::fs::read(&path)                       else { return Self::default(); };
         let Ok(v)       = serde_json::from_slice::<Value>(&bytes)    else { return Self::default(); };
 
+        // Register custom tools up front — `default_tool` (and later every saved
+        // pane) resolves its tool by token through the live registry, so the
+        // registry has to be populated before any of those lookups run.
+        let custom_tools = parse_custom_tools(&v);
+        for def in &custom_tools {
+            crate::agent::register_custom_tool(def);
+        }
+
         Self {
+            custom_tools,
             dev_dir: v.get("dev_dir")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
@@ -313,6 +430,31 @@ impl Prefs {
             notifications: v.get("notifications")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            // Absent/out-of-range → the calm built-in defaults.
+            flash_brightness: v.get("flash_brightness")
+                .and_then(Value::as_f64)
+                .map(|f| (f as f32).clamp(0.1, 1.0))
+                .unwrap_or(FLASH_BRIGHTNESS_DEFAULT),
+            flash_width: v.get("flash_width")
+                .and_then(Value::as_f64)
+                .map(|f| (f as f32).clamp(0.0, 1.0))
+                .unwrap_or(FLASH_WIDTH_DEFAULT),
+            flash_seconds: v.get("flash_seconds")
+                .and_then(Value::as_f64)
+                .map(|f| (f as f32).clamp(FLASH_SECONDS_MIN, FLASH_SECONDS_MAX))
+                .unwrap_or(FLASH_SECONDS_DEFAULT),
+            // Absent/invalid → follow the theme's active color.
+            flash_color: v.get("flash_color")
+                .and_then(Value::as_str)
+                .and_then(color_from_hex),
+            // Absent/invalid → follow the theme (primary for pinned, tertiary
+            // for global); a stored pick overrides it in every theme.
+            note_pinned_color: v.get("note_pinned_color")
+                .and_then(Value::as_str)
+                .and_then(color_from_hex),
+            note_global_color: v.get("note_global_color")
+                .and_then(Value::as_str)
+                .and_then(color_from_hex),
         }
     }
 
@@ -333,6 +475,7 @@ impl Prefs {
             "accent_tint":         color_to_hex(self.accent_tint),
             "active_color":        self.active_color.map(color_to_hex),
             "default_tool":        self.default_tool.as_str(),
+            "custom_tools":        custom_tools_json(&self.custom_tools),
             "filter_tools_to_installed": self.filter_tools_to_installed,
             "chat_access":         self.chat_access.as_str(),
             "ls_flags":            self.ls_flags,
@@ -345,6 +488,12 @@ impl Prefs {
             "bookstack_shelf":        self.bookstack_shelf,
             "show_line_numbers":      self.show_line_numbers,
             "notifications":          self.notifications,
+            "flash_brightness":       self.flash_brightness,
+            "flash_width":            self.flash_width,
+            "flash_seconds":          self.flash_seconds,
+            "flash_color":            self.flash_color.map(color_to_hex),
+            "note_pinned_color":      self.note_pinned_color.map(color_to_hex),
+            "note_global_color":      self.note_global_color.map(color_to_hex),
         });
         if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
             let _ = std::fs::write(&path, bytes);
@@ -378,6 +527,9 @@ impl Prefs {
         match which {
             PickedColor::Accent => self.accent_tint,
             PickedColor::Active => self.colors().current,
+            PickedColor::Flash  => self.flash_color.unwrap_or_else(|| self.colors().current),
+            PickedColor::NotePinned => self.note_pinned_color.unwrap_or_else(|| self.colors().primary),
+            PickedColor::NoteGlobal => self.note_global_color.unwrap_or_else(|| self.colors().tertiary),
         }
     }
 
@@ -390,6 +542,9 @@ impl Prefs {
                 color_to_hex(self.accent_tint) != color_to_hex(crate::ui::buttons::ACCENT_TINT)
             }
             PickedColor::Active => self.active_color.is_some(),
+            PickedColor::Flash  => self.flash_color.is_some(),
+            PickedColor::NotePinned => self.note_pinned_color.is_some(),
+            PickedColor::NoteGlobal => self.note_global_color.is_some(),
         }
     }
 
@@ -400,6 +555,9 @@ impl Prefs {
                 self.accent_tint = color.unwrap_or(crate::ui::buttons::ACCENT_TINT);
             }
             PickedColor::Active => self.active_color = color,
+            PickedColor::Flash  => self.flash_color = color,
+            PickedColor::NotePinned => self.note_pinned_color = color,
+            PickedColor::NoteGlobal => self.note_global_color = color,
         }
     }
 

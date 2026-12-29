@@ -17,6 +17,10 @@ mod api;
 #[cfg_attr(windows, path = "windows/mod.rs")]
 mod imp;
 
+/// Routing host-tool spawns through `flatpak-spawn --host` inside a Flatpak
+/// sandbox (a no-op natively). Cross-platform; see [`spawn`] for the contract.
+pub mod spawn;
+
 /// Filesystem locations for frms' data. Neutral wrappers over the selected OS
 /// impl so callers write `port::dirs::config()` with no `cfg` in sight.
 pub mod dirs {
@@ -35,6 +39,17 @@ pub mod dirs {
     /// frms' cache dir (`$HOME/.cache/frms` / `%LOCALAPPDATA%\frms`). Not auto-created.
     pub fn cache() -> Option<PathBuf> {
         <Sys as Dirs>::cache()
+    }
+}
+
+/// One-time process startup fixups, run before frms spawns any child.
+pub mod startup {
+    use super::api::Startup;
+    use super::imp::Sys;
+
+    /// Guarantee stdin/stdout/stderr are open — see [`Startup`](super::api::Startup).
+    pub fn ensure_std_streams() {
+        <Sys as Startup>::ensure_std_streams()
     }
 }
 
@@ -63,6 +78,10 @@ pub mod shell {
     /// Whether `cmd` resolves to an executable on `PATH` (honours `PATHEXT`).
     pub fn on_path(cmd: &str) -> bool {
         <Sys as Shell>::on_path(cmd)
+    }
+    /// Drop any cached `on_path` result for `cmd` (after a mid-session install).
+    pub fn forget_on_path(cmd: &str) {
+        <Sys as Shell>::forget_on_path(cmd)
     }
 }
 

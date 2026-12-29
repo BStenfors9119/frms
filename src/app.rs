@@ -11,7 +11,7 @@ use crate::cdp;
 use crate::chat_api;
 use crate::claude_prompt;
 use crate::cloud_sql;
-use crate::db::{self, DbClient, DbEngine, DbProvider, ForeignKey, QueryResult, RoutineRef, StatementOutcome, TableRef};
+use crate::db::{self, DbClient, DbEngine, ForeignKey, QueryResult, RoutineRef, StatementOutcome, TableRef};
 use crate::db_panel::{ColRef, Conj, ConnState, Filter, FilterOp};
 use crate::file_browser::{DirEdit, FileBrowserState};
 use crate::notes::{CategoryChoice, NoteFormat, NoteViewMode, NotesState};
@@ -44,6 +44,12 @@ const PROMPT_SWAP_SETTLE: Duration = Duration::from_millis(250);
 /// to the bottom as replies stream in (auto-scroll to the latest answer).
 pub fn chat_scroll_id(id: TerminalId) -> scrollable::Id {
     scrollable::Id::new(format!("chat-scroll-{id}"))
+}
+
+/// Id of the spec dialog's AI-draft preview scrollable, so it can be snapped to
+/// the bottom as the draft streams in (follow-tail, like the chat panes).
+pub fn spec_draft_scroll_id() -> scrollable::Id {
+    scrollable::Id::new("spec-draft-preview")
 }
 
 // ── splash animation state ────────────────────────────────────────────────────
@@ -94,6 +100,10 @@ pub enum PendingClose {
     Session(usize),
     /// Close the Claude terminal tab with this id.
     Claude(TerminalId),
+    /// Restart the agent behind this tab — kill its (possibly wedged or
+    /// suspended) CLI and relaunch a fresh one in place. Confirmed first because
+    /// the running session's conversation is lost.
+    RestartAgent(TerminalId),
 }
 
 /// Full-screen file picker for choosing a local file. Carries its own
@@ -112,6 +122,19 @@ pub enum PickerPurpose {
     ReceiverCopy(u64),
     /// Use the chosen file as the Cloud SQL Proxy's service-account key.
     CloudSqlCredentials,
+    /// Pick the directory the spec drafter may read. Unlike the others this
+    /// chooses a *folder*, not a file (see [`PickerPurpose::is_dir_pick`]).
+    SpecProjectDir,
+    /// Pick an already-installed CLI binary for the Add/Edit-tool form, instead
+    /// of typing its command and trusting it's on `PATH`. The chosen absolute
+    /// path fills the tool dialog's "CLI command" field.
+    ToolBinary,
+    /// Pick the base directory a new agent runs in, from inside the Agents
+    /// dialog's session's project. Folder mode, like [`Self::SpecProjectDir`].
+    AgentBaseDir,
+    /// Re-root a project: pick the new base directory for the session with this
+    /// id (where its shell/agents start and its notes are scoped). Folder mode.
+    ProjectDir(usize),
 }
 
 impl PickerPurpose {
@@ -122,6 +145,14 @@ impl PickerPurpose {
                 format!("Choose a file to copy to “{receiver_name}”"),
             PickerPurpose::CloudSqlCredentials =>
                 String::from("Choose the Cloud SQL service-account key"),
+            PickerPurpose::SpecProjectDir =>
+                String::from("Choose the project folder for the spec draft"),
+            PickerPurpose::ToolBinary =>
+                String::from("Choose the tool's CLI binary"),
+            PickerPurpose::AgentBaseDir =>
+                String::from("Choose the agent's base directory"),
+            PickerPurpose::ProjectDir(_) =>
+                String::from("Choose the project's base directory"),
         }
     }
 
@@ -132,7 +163,65 @@ impl PickerPurpose {
                 "Click a folder to open it; click a file to copy it.",
             PickerPurpose::CloudSqlCredentials =>
                 "Click a folder to open it; click your auth.json to use it.",
+            PickerPurpose::SpecProjectDir =>
+                "Open folders to navigate; “Use this folder” picks the one you're in.",
+            PickerPurpose::ToolBinary =>
+                "Click a folder to open it; click the executable to use its path.",
+            PickerPurpose::AgentBaseDir =>
+                "Open folders to navigate; “Use this folder” picks the one you're in. It must be inside the project.",
+            PickerPurpose::ProjectDir(_) =>
+                "Open folders to navigate; “Use this folder” makes the one you're in this project's root.",
         }
+    }
+
+    /// Whether this purpose picks a directory rather than a file — flips the
+    /// picker into folder mode (a "Use this folder" button, no file rows).
+    fn is_dir_pick(self) -> bool {
+        matches!(
+            self,
+            PickerPurpose::SpecProjectDir
+                | PickerPurpose::AgentBaseDir
+                | PickerPurpose::ProjectDir(_),
+        )
+    }
+}
+
+/// Resolve the Agents dialog's base-directory field against the project root
+/// `root`. Accepts a path relative to the root or an absolute one anywhere on
+/// disk — the agent isn't confined to the project tree.
+///
+/// * `Ok(None)` — blank, or the root itself: the agent runs at the root.
+/// * `Ok(Some(rel))` — an existing folder inside the project, as a path
+///   relative to `root` (what panes store and sessions persist).
+/// * `Ok(Some(abs))` — an existing folder outside the project, kept as an
+///   absolute path so the agent can run wherever it's pointed.
+/// * `Err(reason)` — the path doesn't exist, or exists but isn't a folder.
+pub fn resolve_agent_base_dir(root: &std::path::Path, input: &str) -> Result<Option<PathBuf>, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let candidate = {
+        let p = std::path::Path::new(input);
+        if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
+    };
+    if !candidate.is_dir() {
+        return Err(if candidate.exists() {
+            "Not a folder".to_string()
+        } else {
+            "Folder not found".to_string()
+        });
+    }
+    let cand_c = candidate.canonicalize().map_err(|_| "Folder not found".to_string())?;
+    // A folder inside the project is stored relative to the root (what panes
+    // persist and `agent_dir` re-joins); anywhere else keeps its absolute path.
+    match root.canonicalize() {
+        Ok(root_c) => match cand_c.strip_prefix(&root_c) {
+            Ok(rel) if rel.as_os_str().is_empty() => Ok(None),
+            Ok(rel) => Ok(Some(rel.to_path_buf())),
+            Err(_)  => Ok(Some(cand_c)),
+        },
+        Err(_) => Ok(Some(cand_c)),
     }
 }
 
@@ -157,37 +246,104 @@ pub struct UsageBreakdown {
 /// recreating them. Opened from the agent strip's "Agents" button (or
 /// Ctrl+Shift+M).
 pub struct AgentsDialog {
-    /// Session whose agent panes are being retargeted, captured when the
-    /// dialog opened so switching projects behind it can't move the goalposts.
+    /// Session whose agent panes are being managed, captured when the dialog
+    /// opened so switching projects behind it can't move the goalposts.
     pub session_id: usize,
-    /// Agent panes ticked for the change, by terminal id. Panes that have gone
-    /// away since are ignored on apply.
-    pub selected:   Vec<TerminalId>,
-    /// The model the user picked, with the tool whose list it came from.
-    /// `None` until they choose one — Apply stays disabled meanwhile.
+    /// Which tab is showing: the create form, or the running-agent list. The
+    /// dialog opens on [`AgentsTab::New`] — starting a session is the common
+    /// reason to open it.
+    pub tab:        AgentsTab,
+    /// The model picked for the agent about to be started, with the tool whose
+    /// list it came from. `None` until the user chooses one — the "New agent"
+    /// button stays disabled meanwhile. New-agent only; a running pane is
+    /// retargeted inline from its own row (see `retargeting`).
     pub choice:     Option<(crate::agent::AiTool, crate::agent::ToolModel)>,
-    /// Which tool's models the MODEL list is currently showing. Only the view
-    /// tab — the actual pick lives in `choice`, which carries its own tool, so
+    /// Which tool's models the New-agent selector is currently showing. Only the
+    /// view tab — the pick lives in `choice`, which carries its own tool, so
     /// switching tabs never disturbs a selection. Starts on the default tool.
     pub model_tool: crate::agent::AiTool,
-    /// Result of the last Apply, shown in the dialog: how many panes switched
-    /// in place, how many were restarted, and how many were skipped.
-    pub outcome:    Option<ModelChangeOutcome>,
-    /// The pane whose ✕ has been pressed and is awaiting confirmation. Closing
-    /// ends a running CLI, so it asks first — inline in the row rather than as
-    /// a second overlay stacked on this one.
+    /// The pane whose Stop has been pressed and is awaiting confirmation (Running
+    /// tab). Stopping ends a running CLI, so it asks first — inline in the row
+    /// rather than as a second overlay stacked on this one.
     pub confirming: Option<TerminalId>,
-    /// Name for the agent about to be started, typed in the NEW row. Naming a
-    /// session up front beats starting it as "Build 3" and renaming it after,
-    /// which is the only way a name could be set before. Blank keeps the
-    /// positional label. Cleared once an agent is created.
+    /// The running pane whose inline model-retarget picker is expanded (Running
+    /// tab). Picking a model from it switches that one pane immediately (see
+    /// [`Frms::apply_model_change`]); `None` collapses every row to its summary.
+    pub retargeting: Option<TerminalId>,
+    /// Name for the agent about to be started, typed in the New-agent form.
+    /// Naming a session up front beats starting it as "Build 3" and renaming it
+    /// after. Blank keeps the positional label. Cleared once an agent is created.
     pub name:       String,
+    /// Base directory for the agent about to be started, as typed (or filled
+    /// by Browse…) in the New-agent form — any folder, relative to the project
+    /// root or an absolute path anywhere. Blank runs the agent at the project
+    /// root, as before. Resolved by [`resolve_agent_base_dir`].
+    pub base_dir:   String,
+    /// Reasoning effort the New-agent form starts an agent at (Claude only; see
+    /// [`crate::agent::Effort`]). `Default` leaves the CLI on its own effort.
+    pub effort:     crate::agent::Effort,
+    /// Keyboard focus-ring index into the dialog's ordered focus targets (see
+    /// [`crate::ui::agents_dialog::focus_targets`]).
+    pub focus:      usize,
     /// A model requery ([`crate::models`]) is in flight — the Refresh button is
     /// disabled and reads "Refreshing…" until [`Message::ModelsRefreshed`] lands.
     pub refreshing: bool,
     /// Result of the last requery, shown under the MODEL header ("Loaded N Claude
     /// models" or a short failure reason). `None` until one has been attempted.
     pub models_status: Option<String>,
+}
+
+/// Add/edit form for a custom [`crate::agent::AiTool`]. Opened from the Profile
+/// "AI tools" section or the Agents dialog; on save it registers the tool and
+/// writes it to prefs, so a user-defined CLI joins the built-ins everywhere
+/// (the "+ Agent" picker, the default-tool list, spawn) without a rebuild.
+#[derive(Debug, Clone, Default)]
+pub struct ToolDialog {
+    /// Token of the tool being edited, or `None` when creating a new one. On save
+    /// the tool is (re)registered under its *current* token; if an edit changed
+    /// the token, the old registration and prefs entry are dropped so no stale
+    /// duplicate lingers.
+    pub editing:         Option<String>,
+    pub label:           String,
+    pub binary:          String,
+    pub install_command: String,
+    pub login_hint:      String,
+    /// Model rows the user typed: display label + `--model` value. The implicit
+    /// "Default" entry is added at registration, so it isn't listed here.
+    pub models:          Vec<ToolModelDraft>,
+    /// Keyboard focus-ring index (see [`crate::ui::tool_dialog::focus_targets`]).
+    pub focus:           usize,
+    /// Validation message shown when Save is pressed with a blank name or binary.
+    pub error:           Option<String>,
+}
+
+/// One editable model row in the [`ToolDialog`].
+#[derive(Debug, Clone, Default)]
+pub struct ToolModelDraft {
+    pub label:   String,
+    pub cli_arg: String,
+}
+
+/// Which [`ToolDialog`] text field an edit targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolField {
+    Label,
+    Binary,
+    Install,
+    Login,
+}
+
+/// Which tab the Agents dialog is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AgentsTab {
+    /// The create form: name, agent/model, effort, and the start buttons.
+    #[default]
+    New,
+    /// Running agents for the current project only — the tab the dialog was
+    /// opened from. Labelled with the project's name ("frms Agents").
+    Project,
+    /// Running agents across every project, one distinguished card each.
+    All,
 }
 
 /// Tally of what an Apply actually did, per delivery method.
@@ -206,24 +362,66 @@ impl ModelChangeOutcome {
     pub fn changed(&self) -> usize {
         self.in_place + self.respawned
     }
+}
 
-    /// One-line summary for the dialog's status row.
-    pub fn summary(&self) -> String {
-        let plural = |n: usize| if n == 1 { "agent" } else { "agents" };
-        let mut parts = Vec::new();
-        if self.in_place > 0 {
-            parts.push(format!("{} {} switched", self.in_place, plural(self.in_place)));
-        }
-        if self.respawned > 0 {
-            parts.push(format!("{} restarted", self.respawned));
-        }
-        if self.skipped > 0 {
-            parts.push(format!("{} skipped (different tool)", self.skipped));
-        }
-        if parts.is_empty() {
-            "Nothing to change.".to_string()
-        } else {
-            parts.join(" · ")
+/// State for the "New Spec" dialog — the section checklist, custom sections,
+/// and the optional AI-draft area. The created note is a `Spec` note (see
+/// [`crate::notes::NotesState::create_spec`]); nothing here is persisted.
+pub struct SpecDialog {
+    pub title:        String,
+    /// Section keys currently ticked (see [`crate::spec::SECTIONS`]).
+    pub selected:     Vec<String>,
+    /// Custom section headings the user added, in the order added.
+    pub custom:       Vec<String>,
+    /// Draft text in the "add a custom section" field.
+    pub custom_input: String,
+    /// Synopsis fed to the AI drafter.
+    pub synopsis:     String,
+    /// Let the drafter read a project tree so "Affected Areas" is grounded.
+    /// Off by default — on means a slower, repo-aware draft.
+    pub project_access: bool,
+    /// Which directory the draft may read when `project_access` is on. Defaults
+    /// to the active session's project, but the user can point it anywhere (or
+    /// clear it). Only used when it names a real directory.
+    pub project_dir:  String,
+    /// True while an AI draft is streaming in.
+    pub drafting:     bool,
+    /// Animation phase for the "section being written" pulse, advanced by a
+    /// timer while `drafting`. Read as `sin(pulse)` in the section grid.
+    pub pulse:        f32,
+    /// Keyboard focus-ring index into the dialog's ordered focus targets (see
+    /// [`crate::ui::spec_dialog::focus_targets`]). Tab/Shift+Tab move it; starts
+    /// on the title field.
+    pub focus:        usize,
+    /// The AI draft accumulated so far (streamed); `None` until one is asked
+    /// for. When present, the user can create the spec from it or discard it.
+    pub draft:        Option<String>,
+    /// A short progress/err line shown under the draft area.
+    pub status:       Option<String>,
+    /// Whether the 3D Part section grid is showing. Off for a fresh dialog so
+    /// software specs stay compact; switched on (for the dialog's life) by the
+    /// 3D Part preset, so unticking sections never yanks the grid away.
+    pub show_3d:      bool,
+}
+
+impl SpecDialog {
+    /// A fresh dialog pre-ticked with the default preset's sections.
+    pub fn new() -> Self {
+        Self {
+            title:        String::new(),
+            selected:     crate::spec::SpecPreset::DEFAULT.keys()
+                .iter().map(|k| k.to_string()).collect(),
+            custom:       Vec::new(),
+            custom_input: String::new(),
+            synopsis:     String::new(),
+            project_access: false,
+            project_dir:  String::new(),
+            drafting:     false,
+            pulse:        0.0,
+            focus:        0,
+            draft:        None,
+            status:       None,
+            show_3d:      false,
         }
     }
 }
@@ -249,6 +447,9 @@ pub struct Frms {
     pub new_session_dir:         String,
     pub new_session_file_browser: FileBrowserState,
     pub renaming_session:        Option<(usize, String)>,
+    /// While the user is dragging a session tab to reorder it, the index of the
+    /// session being dragged within `sessions`. `None` when no drag is active.
+    pub dragging_session:        Option<usize>,
     /// Inline rename for a Claude terminal tab — `(terminal_id, draft)`.
     pub renaming_claude:         Option<(TerminalId, String)>,
     /// A Profile-tab color picker's hex field while it holds text that isn't a
@@ -268,6 +469,25 @@ pub struct Frms {
     agent_strip_sig:             u64,
     /// `Some` while the "Change model" dialog is on screen.
     pub agents_dialog:            Option<AgentsDialog>,
+    /// The add/edit-custom-tool form, when open. Floats above the Profile section
+    /// and the Agents dialog, either of which can open it.
+    pub tool_dialog:              Option<ToolDialog>,
+    /// True while the "Clean up agents" dialog is on screen (opened from the
+    /// button beside the header's "Claude procs" readout). The list is derived
+    /// live from the running panes each frame.
+    pub cleanup_open:            bool,
+    /// Keyboard focus-ring index into the cleanup dialog: one per agent row (its
+    /// Close), then "Close all idle" (when shown), then the dialog's Close.
+    pub cleanup_focus:           usize,
+    /// True while the "New Note" type chooser (Text note / Spec) is on screen.
+    /// Opened by the notes "+ New" button or Ctrl+Shift+N; a choice (or Esc)
+    /// closes it. A small modal, not an inline menu, so the list never shifts.
+    pub new_note_open:           bool,
+    /// Keyboard focus-ring index in the New Note chooser: 0 Text note, 1 Spec,
+    /// 2 Cancel.
+    pub new_note_focus:          usize,
+    /// `Some` while the "New Spec" dialog is on screen.
+    pub spec_dialog:             Option<SpecDialog>,
     next_terminal_id:            u64,
     next_session_id:             usize,
     pub claude_stats:            ClaudeStats,
@@ -295,6 +515,9 @@ pub struct Frms {
     /// True once the "Claude Code required" startup prompt has been dismissed
     /// this session (shown whenever `claude` is missing; not persisted).
     pub claude_notice_dismissed: bool,
+    /// In-app Claude Code install state while the notice is up: `None` = idle
+    /// (offer the button), `Some(Running)` / `Some(Failed)` = mid/after install.
+    pub claude_install:          Option<crate::claude_setup::Install>,
     /// Anonymous usage telemetry sender (no-op when the user has opted out).
     pub telemetry:               crate::telemetry::Telemetry,
     pub notes:                   NotesState,
@@ -305,8 +528,66 @@ pub struct Frms {
     pub csv_import_rows:         Vec<Vec<String>>,
     /// Active theme-color crossfade. `None` when the theme is settled.
     pub theme_anim:              Option<ThemeAnim>,
+    /// Short highlight on the tab a keyboard shortcut just moved, so the eye can
+    /// follow the jump. `None` once it has faded out.
+    pub move_flash:              Option<MoveFlash>,
     /// When true the top header collapses to a slim bar with just an expand toggle.
     pub header_collapsed:        bool,
+    /// Which Profile-tab sections are expanded. The rest show only their header
+    /// (see `ui::plugin_panel::collapsible`). In-memory, reset to the defaults
+    /// each launch — just Appearance open, so the tab opens compact.
+    pub expanded_profile_sections: std::collections::HashSet<crate::ui::plugin_panel::ProfileSection>,
+    /// Keyboard focus-ring position in the open Profile section: an index into
+    /// `ui::plugin_panel::section_controls(ring_section, ..)`, or `None` when
+    /// the ring isn't active. Set by the Alt+1…8 jump, walked by Tab/arrows.
+    /// In-memory — the ring is a transient navigation state, not a preference.
+    pub profile_focus: Option<usize>,
+    /// Keyboard focus-ring position in the Notes tab: an index into
+    /// `ui::plugin_panel::notes_focus_targets(..)`, or `None` when the ring
+    /// isn't armed. Armed by Alt+N / Ctrl+Shift+G, walked by Tab/arrows.
+    pub notes_focus: Option<usize>,
+    /// True while the ring has handed off to the note body `text_editor` (via
+    /// Title+Enter). Tab then indents the body rather than moving the ring, and
+    /// Esc steps back to the ring on the Title field.
+    pub notes_editing_body: bool,
+    /// Keyboard focus-ring position in the file-browser pane: an index into
+    /// `ui::file_browser::focus_targets(..)`, or `None` when the ring isn't
+    /// armed. Armed by cycling onto the file-browser pane (Ctrl+Shift+←/→).
+    pub fb_focus: Option<usize>,
+    /// Keyboard focus-ring position in the Docs tab: an index into
+    /// `ui::docs_panel::focus_targets(..)`, or `None` when the ring isn't armed.
+    /// Armed by Alt+D (the toolbox jump) and Ctrl+Shift+S (the Docs search).
+    pub docs_focus: Option<usize>,
+    /// Keyboard focus-ring position in the Receivers tab: an index into
+    /// `ui::receivers_panel::focus_targets(..)`, or `None` when the ring isn't
+    /// armed. Armed by the Receivers toolbox jump; yields to a focused SSH pane.
+    pub recv_focus: Option<usize>,
+    /// Keyboard focus-ring position in the Terminals tab: an index into
+    /// `ui::plugin_panel::terminals_focus_targets(..)`, or `None` when the ring
+    /// isn't armed. Armed by the Terminals toolbox jump; yields to the embedded
+    /// terminal once it's focused (Enter in Name, or a click).
+    pub term_focus: Option<usize>,
+    /// Keyboard focus-ring position in the session tab bar: an index into
+    /// `ui::session_bar::focus_targets(..)`, or `None` when the ring isn't armed.
+    /// Armed by Ctrl+<digit> (jump to session N) and by cycling onto the tab bar
+    /// (Ctrl+Tab). Only drives the single (non-split) bar.
+    pub tab_focus: Option<usize>,
+    /// Keyboard focus-ring position in the header: an index into
+    /// `ui::header::focus_targets(..)`, or `None` when the ring isn't armed.
+    /// Armed by cycling onto the header (Ctrl+Tab).
+    pub header_focus: Option<usize>,
+    /// Keyboard focus-ring position in the DB panel: an index into
+    /// `ui::db_panel::focus_targets(..)`, or `None` when the ring isn't armed.
+    /// Armed by cycling onto the DB panel (Ctrl+Tab) while its Database tab is
+    /// shown. Covers the buttons/pick-lists/checkboxes the panel's native Tab
+    /// (focus_next over its combo_boxes / SQL editor) can't reach; Esc hands the
+    /// keyboard back to that native Tab.
+    pub db_focus: Option<usize>,
+    /// Keyboard focus-ring index in the new-project dialog (always valid: the
+    /// dialog always has ≥1 target). Walked by Tab while the dialog is open.
+    pub new_session_focus: usize,
+    /// Keyboard focus-ring index in the Preferences dialog.
+    pub prefs_focus: usize,
     /// Active plugin-panel resize drag, if any. The first `Move` event after
     /// `Start` initialises `last_x` so width updates are purely delta-based —
     /// no need to know the window width.
@@ -358,12 +639,54 @@ impl ThemeAnim {
     }
 }
 
+/// Which tab a keyboard reorder just moved. Identified by a stable id (not an
+/// index) so the highlight stays on the right tab as the list shifts around it.
+#[derive(Clone, Copy, PartialEq)]
+enum FlashTarget {
+    Project(usize),    // session id
+    Agent(TerminalId), // agent pane id
+}
+
+/// A brief highlight on the tab a keyboard shortcut just moved. A drag is its
+/// own feedback; a keypress isn't, so the moved tab glows and fades back to
+/// normal over `DURATION`, driven by the same 16 ms tick the theme crossfade
+/// uses. Only one tab flashes at a time — the most recent move wins.
+pub struct MoveFlash {
+    target:   FlashTarget,
+    started:  Instant,
+    /// How long this flash runs — copied from the user's `flash_seconds` pref
+    /// when the move happens, so changing the pref doesn't disturb a live flash.
+    duration: Duration,
+}
+
+impl MoveFlash {
+    /// How loud the flash is right now, 1.0 → 0.0. It *breathes* (a couple of
+    /// gentle pulses) over a slow decay rather than fading straight out, so the
+    /// tab keeps drawing the eye for the whole duration instead of going quiet
+    /// after the first instant. Never dips to nothing while alive — the pulse
+    /// floor keeps the lit tab clearly on, just brightening and dimming. The
+    /// brightness pref is applied by the caller, not here.
+    fn intensity(&self) -> f32 {
+        let t = (self.started.elapsed().as_secs_f32()
+            / self.duration.as_secs_f32().max(0.1))
+            .clamp(0.0, 1.0);
+        // Decays slowly at first (holds bold), then eases away toward the end.
+        let envelope = 1.0 - t * t;
+        // Two soft pulses across the life; floor 0.44 so it never blanks.
+        let pulse = 0.72 + 0.28 * (t * std::f32::consts::TAU * 2.0).cos();
+        envelope * pulse
+    }
+    fn finished(&self) -> bool { self.started.elapsed() >= self.duration }
+}
+
 // ── messages ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 pub enum Message {
     // Sessions
     SessionSelected(usize),
+    /// Ctrl+<digit>: jump to session N *and* arm the tab-bar focus ring on it.
+    SessionSelectedArmed(usize),
     NewSessionRequested,
     NewSessionNameEdited(String),
     NewSessionDirEdited(String),
@@ -388,6 +711,19 @@ pub enum Message {
     /// Tab clicked inside one slot of the split view — swap that slot to
     /// display the chosen session instead. Carries `(slot, session_index)`.
     SplitSlotSessionSelected(SplitSlot, usize),
+    /// Drag-to-reorder for the session tab bar. `Start` carries the dragged
+    /// session's index; `Over` carries the index the cursor has moved onto (the
+    /// list reorders live as the handle passes each tab). The drop is finalized
+    /// by the shared `TabDragReleased` on mouse-up.
+    SessionDragStart(usize),
+    SessionDragOver(usize),
+    /// Keyboard reorder of the *active* project tab: slide it one slot toward
+    /// the end (`forward`) or the start. The keyboard twin of dragging the
+    /// grip; clamps at the ends (no wrap) and saves the new order.
+    SessionMoveActive { forward: bool },
+    /// Keyboard reorder of the *active* agent tab within the active session —
+    /// the agent-strip counterpart of [`SessionMoveActive`].
+    AgentPaneMoveActive { forward: bool },
     // Layout
     /// Resize event from a session's inner pane grid. The first field is the
     /// `session.id` so split view doesn't confuse top vs. bottom split IDs.
@@ -401,6 +737,13 @@ pub enum Message {
     CopyPath(String),
     /// Re-read the current directory in the file browser.
     FileBrowserRefresh,
+    /// Make the folder the file browser is currently showing the active
+    /// session's project root (where its shell/agents start, notes scope).
+    ProjectRootSetHere,
+    /// Open the directory picker to re-root the project (session) at this tab
+    /// index — the project-tab 🗁 button. Resolves to the session's id when the
+    /// folder is chosen, so a tab reorder between open and choose is harmless.
+    ProjectDirPickOpened(usize),
     /// Hide/show the active session's file-browser pane.
     FileBrowserToggleCollapsed,
     /// Begin an inline create/rename/delete on a directory.
@@ -443,8 +786,6 @@ pub enum Message {
     /// it. Emitted by a right-click on a terminal canvas that has a selection —
     /// the copy half of the one-button copy/paste gesture.
     TerminalCopyFrom(TerminalId),
-    /// Turn the active terminal's selection into a new note (Ctrl+Shift+N).
-    TerminalSendToNote,
     /// Turn the given terminal's selection into a new note, then clear it.
     /// Emitted by the floating "+ Note" button drawn next to a finished
     /// selection on a terminal canvas.
@@ -470,12 +811,7 @@ pub enum Message {
     /// The trailing name is what the user typed in the Agents dialog's name
     /// field before pressing the button — `None`/blank leaves the new tab on
     /// its positional label, which is what the quick shortcut sends.
-    AgentAdded(AgentKind, crate::agent::AiTool, crate::agent::ToolModel, Option<String>),
-    /// Add a Build pane using the user's default tool at its default model
-    /// (the Ctrl+Shift+T quick shortcut). Resolved to [`Message::AgentAdded`] in
-    /// `update`, where the prefs are reachable.
-    NewDefaultAgent,
-    /// Toggle the "+ Agent" dropdown menu open/closed.
+    AgentAdded(AgentKind, crate::agent::AiTool, crate::agent::ToolModel, crate::agent::Effort, Option<String>),
     /// Nudge the agent-tab strip one tab's worth left/right — the ❮ ❯ buttons
     /// beside it, for reaching tabs that have scrolled out of the strip.
     AgentTabsNudged { forward: bool },
@@ -502,24 +838,32 @@ pub enum Message {
     FindStepped(TerminalId, bool),
     /// Close the find bar and drop its highlights.
     FindClosed(TerminalId),
-    /// Open the "Change model" dialog for the active session, pre-ticking the
-    /// agent pane that's currently in front.
+    /// Open the Agents dialog for the active session, on the New-agent tab.
     AgentsDialogOpened,
-    /// Dismiss the "Change model" dialog without applying anything.
+    /// Dismiss the Agents dialog.
     AgentsDialogClosed,
-    /// Tick / untick one agent pane in the "Change model" dialog.
-    AgentsDialogPaneToggled(TerminalId),
-    /// Tick every eligible pane (`true`) or none (`false`).
-    AgentsDialogSelectAll(bool),
-    /// Pick the model to switch the ticked panes to, from `AiTool`'s list.
+    /// Switch between the New-agent and Running-agents tabs.
+    AgentsDialogTabSelected(AgentsTab),
+    /// Pick the model the next new agent starts on, from `AiTool`'s list.
     AgentsDialogModelPicked(crate::agent::AiTool, crate::agent::ToolModel),
-    /// Switch the MODEL list to another tool's tab (view only — the current
-    /// pick in `choice` is left alone).
+    /// Switch the New-agent model selector to another tool's tab (view only —
+    /// the current pick in `choice` is left alone).
     AgentsDialogModelToolSelected(crate::agent::AiTool),
-    /// Typed into the NEW row's name field — the name the next agent starts under.
+    /// Typed into the New-agent name field — the name the next agent starts under.
     AgentsDialogNameEdited(String),
-    /// Apply the picked model to every ticked pane.
-    AgentsDialogApplied,
+    /// Pick the reasoning effort the New-agent form starts an agent at (Claude only).
+    AgentsDialogEffortPicked(crate::agent::Effort),
+    /// Typed into the New-agent base-directory field.
+    AgentsDialogBaseDirEdited(String),
+    /// Open the folder picker to choose the new agent's base directory.
+    AgentsDialogBaseDirBrowse,
+    /// Expand the inline model-retarget picker on a running agent's row.
+    AgentsDialogRetargetOpened(TerminalId),
+    /// Collapse the inline retarget picker without changing anything.
+    AgentsDialogRetargetCancelled,
+    /// Retarget one running pane to `model` from its inline picker, applying
+    /// immediately (switches in place or respawns, per the tool).
+    AgentsDialogPaneModelPicked(TerminalId, crate::agent::AiTool, crate::agent::ToolModel),
     /// Requery Claude's available models from the API (the MODEL "Refresh"
     /// button), so a newly-shipped model shows up without restarting frms.
     AgentsDialogRefreshModels,
@@ -534,6 +878,49 @@ pub enum Message {
     AgentsDialogPaneStopped(TerminalId),
     /// Start a stopped pane's CLI again, from the pane body.
     AgentRestarted(TerminalId),
+    /// Move the Agents dialog's focus ring (Tab / Shift+Tab).
+    AgentsFocusMove { shift: bool },
+    /// Activate the Agents dialog's focused control (Enter / Space).
+    AgentsFocusActivate,
+    /// Open the add/edit-custom-tool form. `Some(token)` edits that custom tool;
+    /// `None` starts a blank new-tool form.
+    ToolDialogOpened(Option<String>),
+    /// Dismiss the custom-tool form without saving.
+    ToolDialogClosed,
+    /// Edit one of the custom-tool form's single-line fields.
+    ToolDialogFieldEdited(ToolField, String),
+    /// Open the file picker to browse for the tool's CLI binary; the chosen
+    /// path fills the "CLI command" field (see [`PickerPurpose::ToolBinary`]).
+    ToolDialogBrowseBinary,
+    /// Add a blank model row to the custom-tool form.
+    ToolDialogModelAdded,
+    /// Remove the model row at this index from the custom-tool form.
+    ToolDialogModelRemoved(usize),
+    /// Edit the label of the custom-tool form's model row at this index.
+    ToolDialogModelLabelEdited(usize, String),
+    /// Edit the `--model` value of the custom-tool form's model row at this index.
+    ToolDialogModelArgEdited(usize, String),
+    /// Validate and save the custom-tool form: register the tool and persist it.
+    ToolDialogSaved,
+    /// Remove the custom tool with this token (from the registry and prefs).
+    ToolRemoved(String),
+    /// Move the custom-tool form's keyboard focus ring (Tab / Shift+Tab).
+    ToolFocusMove { shift: bool },
+    /// Activate the custom-tool form's focused control (Enter / Space).
+    ToolFocusActivate,
+    /// Open the "Clean up agents" dialog (the button beside "Claude procs").
+    CleanupDialogOpened,
+    /// Dismiss the "Clean up agents" dialog.
+    CleanupDialogClosed,
+    /// Close one agent from the cleanup dialog — stop its CLI, keep the tab.
+    CleanupPaneStopped(TerminalId),
+    /// Close every agent the cleanup dialog flagged as idle (beyond
+    /// [`crate::ui::cleanup_dialog::STALE_IDLE`]).
+    CleanupIdleStopped,
+    /// Move the cleanup dialog's focus ring (Tab / Shift+Tab).
+    CleanupFocusMove { shift: bool },
+    /// Activate the cleanup dialog's focused control (Enter / Space).
+    CleanupFocusActivate,
     /// Edited the draft input of a chat (Research/Chat) pane.
     ChatInputAction(TerminalId, text_editor::Action),
     /// Interaction with a completed transcript bubble (the `usize` indexes
@@ -568,6 +955,10 @@ pub enum Message {
     ChatScrolled(TerminalId, scrollable::Viewport),
     /// Close a Claude terminal tab from a session (only when more than one exists).
     ClaudeSessionClosed(TerminalId),
+    /// Restart the agent behind this tab — relaunch its CLI from scratch,
+    /// keeping the tab, name, model and effort. The recovery path for a session
+    /// that has wedged (e.g. an accidental Ctrl+Z suspended it). Confirmed first.
+    ClaudeSessionRestarted(TerminalId),
     /// Begin inline rename of the named Claude terminal tab.
     ClaudeRenameStarted(TerminalId),
     ClaudeRenameEdited(String),
@@ -616,6 +1007,10 @@ pub enum Message {
     ClaudeNoticeDismissed,
     /// Re-probe the PATH for `claude` (after installing it in a terminal).
     ClaudeRecheck,
+    /// User clicked "Yes, Install Claude Code" — run the user-local installer.
+    ClaudeInstallRequested,
+    /// The in-app installer finished (`Ok` log / `Err` log-or-reason).
+    ClaudeInstallFinished(crate::claude_setup::InstallResult),
     // Stats
     StatsRefresh,
     /// A usage fetch finished. `None` means it failed — the handler keeps the
@@ -635,11 +1030,40 @@ pub enum Message {
     // Plugin panel (DB / Profile / Notes / Terminals)
     /// A tab was clicked in the given slot — switch that slot to the tab.
     PluginTabClicked(PluginSlot, PluginTab),
+    /// Alt+<letter> — keyboard jump straight to a toolbox tool: open the panel
+    /// on this tab and make it the focus stop, or close it if it's already the
+    /// active (single-panel) tab.
+    PluginTabJump(PluginTab),
+    /// Alt+1…8 — open the Profile tool at the Nth section (single-open so Tab
+    /// stays scoped to it), or collapse it if it's already the only one open.
+    ProfileSectionJump(crate::ui::plugin_panel::ProfileSection),
+    /// Tab / Shift+Tab / ↑ / ↓ inside the Profile ring — move the focus one
+    /// control forward or back (wrapping), highlighting it.
+    ProfileFocusMove { forward: bool },
+    /// → / ← inside the Profile ring — adjust the focused control: cycle a
+    /// pick_list's value, nudge a slider by one step.
+    ProfileFocusAdjust { forward: bool },
+    /// Enter / Space inside the Profile ring — activate the focused control:
+    /// toggle a checkbox, press a button, cycle a pick_list forward.
+    ProfileFocusActivate,
+    /// Esc inside the Profile ring — drop the keyboard focus ring.
+    ProfileFocusClear,
     /// Hide a plugin from the tab bar via its per-tab `✕`.
     PluginTabHidden(PluginTab),
     /// Ctrl+Shift+1…9 — focus agent pane N of the active session directly,
     /// without starting the panes in between (see the update arm).
     AgentPaneSelected(usize),
+    /// Drag-to-reorder for the agent tab strip. The owning session's id is
+    /// carried so a drag inside a split slot reorders that slot's session
+    /// rather than whichever session is globally active. `index` is the pane's
+    /// position within that session's `panes`. The drop is finalized by the
+    /// shared `TabDragReleased` on mouse-up.
+    AgentPaneDragStart { session: usize, index: usize },
+    AgentPaneDragOver  { session: usize, index: usize },
+    /// Mouse released anywhere while a tab drag is in progress — end the drag
+    /// and persist the new order once. Emitted by the global drag listener so
+    /// the release registers even when the cursor is off the drag handle.
+    TabDragReleased,
     /// Re-show a hidden plugin (and make it active) from the `+` picker.
     PluginTabShown(PluginTab),
     /// Toggle the `+` add-plugin picker that lists hidden plugins.
@@ -685,6 +1109,15 @@ pub enum Message {
     DocsOpen,
     // Notes
     NotesNew,
+    /// Open the "New Note" type chooser (Text note / Spec). The "+ New" button
+    /// and Ctrl+Shift+N both land here.
+    NotesNewOpened,
+    /// Dismiss the "New Note" chooser without creating anything.
+    NotesNewChooserClosed,
+    /// Move the New Note chooser's focus ring (Tab / Shift+Tab).
+    NotesNewFocusMove { shift: bool },
+    /// Activate the chooser's focused option (Enter / Space).
+    NotesNewFocusActivate,
     NotesSelected(u64),
     /// Filter the notes list by title / body / category text.
     NotesSearchChanged(String),
@@ -713,6 +1146,66 @@ pub enum Message {
     /// Move keyboard focus from the note Title field into the body editor —
     /// emitted by Tab or Enter while naming.
     NotesFocusBody,
+    /// Move the Notes panel's keyboard focus ring (Tab/↓ forward, Shift+Tab/↑ back).
+    NotesFocusMove { forward: bool },
+    /// Activate the Notes ring's focused control (Enter / Space).
+    NotesFocusActivate,
+    /// Back out of the Notes ring: from the body editor → to the Title stop;
+    /// from a control → disarm the ring (Esc).
+    NotesFocusClear,
+    /// Move the file-browser pane's keyboard focus ring (Tab/↓ forward,
+    /// Shift+Tab/↑ back).
+    FbFocusMove { forward: bool },
+    /// Activate the file-browser ring's focused control (Enter / Space).
+    FbFocusActivate,
+    /// Disarm the file-browser ring (Esc).
+    FbFocusClear,
+    /// Move the Docs tab's keyboard focus ring (Tab/↓ forward, Shift+Tab/↑ back).
+    DocsFocusMove { forward: bool },
+    /// Activate the Docs ring's focused control (Enter / Space).
+    DocsFocusActivate,
+    /// Disarm the Docs ring (Esc).
+    DocsFocusClear,
+    /// Move the Receivers tab's keyboard focus ring (Tab/↓ forward, Shift+Tab/↑ back).
+    RecvFocusMove { forward: bool },
+    /// Activate the Receivers ring's focused control (Enter / Space).
+    RecvFocusActivate,
+    /// Disarm the Receivers ring (Esc).
+    RecvFocusClear,
+    /// Move the Terminals tab's keyboard focus ring (Tab/↓ forward, Shift+Tab/↑ back).
+    TermFocusMove { forward: bool },
+    /// Activate the Terminals ring's focused control (Enter / Space).
+    TermFocusActivate,
+    /// Disarm the Terminals ring (Esc).
+    TermFocusClear,
+    /// Move the session tab bar's keyboard focus ring (Tab/→ forward, Shift+Tab/← back).
+    TabFocusMove { forward: bool },
+    /// Activate the tab-bar ring's focused control (Enter / Space).
+    TabFocusActivate,
+    /// Disarm the tab-bar ring (Esc).
+    TabFocusClear,
+    /// Move the header's keyboard focus ring (Tab/→ forward, Shift+Tab/← back).
+    HeaderFocusMove { forward: bool },
+    /// Activate the header ring's focused control (Enter / Space).
+    HeaderFocusActivate,
+    /// Disarm the header ring (Esc).
+    HeaderFocusClear,
+    /// Move the DB panel's keyboard focus ring (Tab/↓ forward, Shift+Tab/↑ back).
+    DbFocusMove { forward: bool },
+    /// Activate the DB panel ring's focused control (Enter / Space).
+    DbFocusActivate,
+    /// Disarm the DB panel ring, handing the keyboard back to the native Tab (Esc).
+    DbFocusClear,
+    /// Move the new-project dialog's focus ring (Tab/Shift+Tab).
+    NsFocusMove { shift: bool },
+    /// Activate the new-project dialog ring's focused control (Enter / Space).
+    NsFocusActivate,
+    /// Esc in the new-project dialog — cancel it if the user is allowed to.
+    NsFocusClose,
+    /// Move the Preferences dialog's focus ring (Tab/Shift+Tab).
+    PrefsFocusMove { shift: bool },
+    /// Activate the Preferences dialog ring's focused control (Enter / Space).
+    PrefsFocusActivate,
     /// A category was picked for the selected note from the dropdown — an
     /// existing one, "General" (uncategorized), or "+ New category…".
     NotesCategorySelected(CategoryChoice),
@@ -750,6 +1243,52 @@ pub enum Message {
     NotesDismissImport(u64),
     /// Dismiss every pending BookStack page.
     NotesDismissAllImports,
+    // Spec dialog (New Spec note)
+    /// Open the "New Spec" dialog from the notes "+ New ▾" menu.
+    SpecDialogOpened,
+    /// Dismiss the "New Spec" dialog without creating anything.
+    SpecDialogClosed,
+    /// Tick / untick a section (by its key) in the spec checklist.
+    SpecSectionToggled(String),
+    /// Deselect every section (the SECTIONS "Clear" button).
+    SpecSectionsCleared,
+    /// Toggle a preset's whole section set on/off. Presets are additive: the
+    /// ticks are the union of the active ones, so several can be combined.
+    SpecPresetToggled(crate::spec::SpecPreset),
+    /// Edited the spec title field.
+    SpecTitleEdited(String),
+    /// Edited the "add a custom section" field.
+    SpecCustomInput(String),
+    /// Add the typed custom section to the list.
+    SpecCustomAdded,
+    /// Remove a custom section (by index).
+    SpecCustomRemoved(usize),
+    /// Edited the AI-synopsis field.
+    SpecSynopsisEdited(String),
+    /// Toggle "let the AI read the project" for drafting.
+    SpecProjectAccessToggled(bool),
+    /// Edited the spec's project-directory field (the folder the draft reads).
+    SpecProjectDirEdited(String),
+    /// Open the folder picker to choose the spec draft's project directory.
+    SpecBrowseProjectDir,
+    /// Kick off AI drafting from the synopsis + chosen sections.
+    SpecDraftRequested,
+    /// A streamed chunk of the AI draft.
+    SpecDraftDelta(String),
+    /// Timer tick advancing the "current section" pulse while drafting.
+    SpecDraftPulse,
+    /// Move the spec dialog's keyboard focus ring (Tab / Shift+Tab).
+    SpecFocusMove { shift: bool },
+    /// Activate the spec dialog's currently focused control (Enter / Space on a
+    /// button; text fields handle their own keys via the capture gate).
+    SpecFocusActivate,
+    /// A tool/activity line from the drafter (shown as progress).
+    SpecDraftActivity(String),
+    /// Drafting finished — `Ok` leaves the draft in place, `Err` shows why.
+    SpecDraftEnded(Result<String, String>),
+    /// Create the spec note. `true` uses the AI draft; `false` uses the
+    /// section skeleton.
+    SpecCreated(bool),
     /// Install an AI CLI tool from the Profile tab: opens a Terminals-plugin
     /// shell running the tool's one-shot install command, then drops the user
     /// into a shell to sign in.
@@ -789,6 +1328,8 @@ pub enum Message {
     ReceiverHostEdited(String),
     ReceiverUserEdited(String),
     ReceiverPasswordEdited(String),
+    /// Toggle masking of the password field between dots and plain text.
+    ReceiverTogglePasswordVisibility,
     ReceiverPortEdited(String),
     /// Open an interactive SSH session to the given receiver.
     ReceiverConnect(u64),
@@ -800,6 +1341,9 @@ pub enum Message {
     ReceiverDisconnectAll(u64),
     /// Collapse/expand the credential form so the SSH terminal can grow.
     ReceiverToggleConnectionForm,
+    /// Hide/show the left tree (categories and devices) so the detail pane
+    /// can use the full width.
+    ReceiverToggleTree,
     /// Open the file picker to choose a local file to copy to the selected receiver.
     ReceiverCopyPick,
     /// Navigate the file picker to a directory.
@@ -839,7 +1383,11 @@ pub enum Message {
     ReceiverImportCancel,
     // Database panel (active session)
     DbEngineChanged(DbEngine),
-    DbProviderChanged(DbProvider),
+    /// "Use a proxy" checkbox — connect through the Cloud SQL Auth Proxy.
+    DbUseProxyToggled(bool),
+    /// Hotkey (Ctrl+Shift+P): flip "Use a proxy" and reveal it on the Database
+    /// tab, so the proxy form can be shown without reaching for the mouse.
+    DbToggleUseProxy,
     DbFormToggleCollapsed,
     DbHostEdited(String),
     DbPortEdited(String),
@@ -848,7 +1396,13 @@ pub enum Message {
     DbDatabaseEdited(String),
     DbFieldSubmitted(&'static str),
     // ── Cloud SQL Auth Proxy (GCP provider only) ──────────────────────────
-    /// Instance connection name (`project:region:instance`) edited.
+    /// Project segment of the instance connection name edited. (Prefilled from
+    /// the service-account key's `project_id` when one is picked.)
+    DbInstanceProjectEdited(String),
+    /// Region segment of the instance connection name edited.
+    DbInstanceRegionEdited(String),
+    /// Instance segment of the instance connection name edited. The three
+    /// segments are joined `project:region:instance` in the code.
     DbInstanceEdited(String),
     /// Open the file picker to choose the proxy's service-account key.
     DbProxyCredentialsPick,
@@ -975,6 +1529,12 @@ pub enum Message {
     PrefsTelemetryToggled(bool),
     /// Profile tab: turn background desktop notifications on/off.
     PrefsNotificationsToggled(bool),
+    /// Profile-tab move-highlight sliders — applied live as the slider drags;
+    /// [`Message::PrefsFlashCommitted`] saves once the drag is let go.
+    PrefsFlashBrightnessChanged(f32),
+    PrefsFlashWidthChanged(f32),
+    PrefsFlashSecondsChanged(f32),
+    PrefsFlashCommitted,
     /// Profile-tab BookStack sync config edits (optional feature; empty until
     /// the user opts in). URL, both token halves, and the shelf name.
     PrefsBookStackUrlEdited(String),
@@ -1003,8 +1563,12 @@ pub enum Message {
     WhatsNewDismissed,
     /// Tick from the per-frame theme-crossfade subscription.
     ThemeAnimTick,
+    /// Tick from the per-frame subscription that fades a moved-tab highlight.
+    MoveFlashTick,
     /// Collapse / expand the top header panel.
     HeaderToggleCollapse,
+    /// Expand / collapse one Profile-tab section.
+    ProfileSectionToggled(crate::ui::plugin_panel::ProfileSection),
 }
 
 // ── application ───────────────────────────────────────────────────────────────
@@ -1027,7 +1591,9 @@ pub fn update(state: &mut Frms, message: Message) -> Task<Message> {
             | Message::SplitResized(..)
             | Message::WindowResized
             | Message::PluginPanelResizeMove(_)
-            | Message::PluginPanelToggled,
+            | Message::PluginPanelToggled
+            | Message::PluginTabJump(_)
+            | Message::ProfileSectionJump(_),
     );
     let task = state.update(message);
     // Agent panes spawn lazily; whatever this message did to the layout, start
@@ -1083,11 +1649,18 @@ impl Frms {
             new_session_dir:          start_dir_str,
             new_session_file_browser: new_session_browser,
             renaming_session:         None,
+            dragging_session:         None,
             renaming_claude:          None,
             color_draft:              None,
             agent_strip_overflow:     false,
             agent_strip_sig:          0,
             agents_dialog:             None,
+            tool_dialog:               None,
+            cleanup_open:             false,
+            cleanup_focus:            0,
+            new_note_open:            false,
+            new_note_focus:           0,
+            spec_dialog:              None,
             usage_breakdown:          None,
             next_terminal_id:         0,
             next_session_id:          1,
@@ -1101,13 +1674,32 @@ impl Frms {
             prefs_file_browser:       prefs_browser,
             claude_installed:         crate::session::claude_on_path(),
             claude_notice_dismissed:  false,
+            claude_install:           None,
             telemetry:                crate::telemetry::Telemetry::disabled(),
             notes:                    NotesState::load(),
             receivers:                crate::receivers::ReceiversState::load(),
             csv_import_rows:          Vec::new(),
             file_picker:              None,
             theme_anim:               None,
+            move_flash:               None,
             header_collapsed:         false,
+            expanded_profile_sections: {
+                let mut s = std::collections::HashSet::new();
+                s.insert(crate::ui::plugin_panel::ProfileSection::Appearance);
+                s
+            },
+            profile_focus:            None,
+            notes_focus:              None,
+            notes_editing_body:       false,
+            fb_focus:                 None,
+            docs_focus:               None,
+            recv_focus:               None,
+            term_focus:               None,
+            tab_focus:                None,
+            header_focus:             None,
+            db_focus:                 None,
+            new_session_focus:        0,
+            prefs_focus:              0,
             plugin_panel_drag:        None,
             plugin_split_drag:        None,
             showing_splash:           true,
@@ -1182,6 +1774,19 @@ impl Frms {
                     .unwrap_or_else(|| *tool.default_model());
                 (tool, model)
             };
+            // Per-tab effort token; missing/old entries default to no flag.
+            let resolve_effort = |i: usize| -> crate::agent::Effort {
+                ps.claude_efforts.get(i)
+                    .and_then(|tok| crate::agent::Effort::from_str(tok))
+                    .unwrap_or_default()
+            };
+
+            // Per-tab base dir, relative to the project; ""/missing = the root.
+            let resolve_dir = |i: usize| -> Option<PathBuf> {
+                ps.claude_dirs.get(i)
+                    .filter(|d| !d.is_empty())
+                    .map(PathBuf::from)
+            };
 
             // `Session::new` always makes pane[0] a pending Build/Claude pane at
             // the default model. If this session's first tab was actually a chat
@@ -1190,15 +1795,19 @@ impl Frms {
             // are a plain replacement — no child to kill.
             if let Some(k0) = ps.claude_kinds.first().copied() {
                 let (tool, model) = resolve_tool_model(0);
+                let effort = resolve_effort(0);
                 if !k0.is_agentic() {
                     let mut chat = ChatPane::new(first_term, k0);
-                    // Carry over a model the user picked for this chat pane.
-                    chat.model = model;
+                    // Carry over the model and effort the user picked for this pane.
+                    chat.model  = model;
+                    chat.effort = effort;
+                    chat.base_dir = resolve_dir(0);
                     session.panes[0] = AgentPane::Chat(chat);
                 } else {
                     session.panes[0] = AgentPane::Pending(crate::agent::PendingPane {
                         stopped: false,
-                        id: first_term, tool, model, name: None,
+                        id: first_term, tool, model, effort, name: None,
+                        base_dir: resolve_dir(0),
                     });
                 }
             }
@@ -1210,7 +1819,7 @@ impl Frms {
                 self.next_terminal_id += 1;
                 let kind  = ps.claude_kinds.get(i).copied().unwrap_or_default();
                 let (tool, model) = resolve_tool_model(i);
-                session.add_agent(tid, kind, tool, model, None);
+                session.add_agent(tid, kind, tool, model, resolve_effort(i), None, resolve_dir(i));
             }
             // Restore per-tab user-assigned names.
             for (i, p) in session.panes.iter_mut().enumerate() {
@@ -1232,6 +1841,10 @@ impl Frms {
             if let Some(u) = &ps.url_input   { session.url_input   = u.clone(); }
             if let Some(u) = &ps.browser_url { session.browser_url = u.clone(); }
             if let Some(p) = &ps.open_file   { session.editor.open(p.clone()); }
+            // Reopen the file browser where the user last browsed in this
+            // project — `Session::new` rooted it at `working_dir`, so only
+            // override when a still-valid saved location exists.
+            if let Some(dir) = &ps.browser_dir { session.file_browser.navigate(dir.clone()); }
             // Restore the plugin panel layout — dock side, split, tabs,
             // sizes, visibility — exactly as the user last arranged it.
             if let Some(panel) = &ps.plugin_panel {
@@ -1337,12 +1950,17 @@ impl Frms {
                 url_input:    Some(s.url_input.clone()),
                 browser_url:  Some(s.browser_url.clone()),
                 open_file:    s.editor.path.clone(),
+                browser_dir:  Some(s.file_browser.current_dir.clone()),
                 center_tab,
                 claude_count: s.panes.len(),
                 claude_names: s.panes.iter().map(|p| p.name().map(str::to_owned)).collect(),
                 claude_kinds: s.panes.iter().map(|p| p.kind()).collect(),
                 claude_tools: s.panes.iter().map(|p| p.tool()).collect(),
                 claude_models: s.panes.iter().map(|p| p.model_choice().token.to_string()).collect(),
+                claude_efforts: s.panes.iter().map(|p| p.effort_choice().as_str().to_string()).collect(),
+                claude_dirs: s.panes.iter()
+                    .map(|p| p.base_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default())
+                    .collect(),
                 plugin_terminals: s.terminals_plugin.terminals.iter()
                     .filter(|t| t.pinned)
                     .map(|t| crate::persisted::PersistedTerminal {
@@ -1538,6 +2156,14 @@ impl Frms {
                     return self.reveal_chat_panes();
                 }
             }
+            Message::SessionSelectedArmed(idx) => {
+                if idx < self.sessions.len() {
+                    self.active_session = idx;
+                    self.arm_tab_ring(idx);
+                    self.save_persisted();
+                    return self.reveal_chat_panes();
+                }
+            }
             Message::AgentPaneSelected(index) => {
                 // Straight to pane N. This matters beyond convenience: a Build
                 // pane starts its CLI the first time it comes on screen, so
@@ -1556,6 +2182,7 @@ impl Frms {
                 self.new_session_name = String::new();
                 self.new_session_file_browser.navigate(start);
                 self.creating_session = true;
+                self.new_session_focus = 0;
             }
             Message::NewSessionDirEdited(s) => {
                 // If a valid directory is typed, navigate the picker to it
@@ -1689,6 +2316,92 @@ impl Frms {
                 }
             }
 
+            // ── tab drag-to-reorder ─────────────────────────────────────────────
+            Message::SessionDragStart(i) => {
+                // Guard the index — the tab set can change between the press
+                // landing and this message being handled.
+                self.dragging_session = (i < self.sessions.len()).then_some(i);
+            }
+            Message::SessionDragOver(target) => {
+                if let Some(from) = self.dragging_session {
+                    if target < self.sessions.len() && from != target {
+                        // `active_session` is an index, so remember which
+                        // session it points at and re-find it after the move —
+                        // otherwise the highlight would jump to a different tab.
+                        let active_id = self.sessions.get(self.active_session).map(|s| s.id);
+                        let item = self.sessions.remove(from);
+                        self.sessions.insert(target, item);
+                        self.dragging_session = Some(target);
+                        if let Some(id) = active_id {
+                            if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
+                                self.active_session = pos;
+                            }
+                        }
+                    }
+                }
+            }
+            Message::AgentPaneDragStart { session, index } => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) {
+                    s.dragging_pane = (index < s.panes.len()).then_some(index);
+                }
+            }
+            Message::AgentPaneDragOver { session, index: target } => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) {
+                    if let Some(from) = s.dragging_pane {
+                        if target < s.panes.len() && from != target {
+                            // Active pane is tracked by `TerminalId`, not index,
+                            // so reordering the Vec can't change the selection.
+                            let item = s.panes.remove(from);
+                            s.panes.insert(target, item);
+                            s.dragging_pane = Some(target);
+                        }
+                    }
+                }
+            }
+            Message::SessionMoveActive { forward } => {
+                // Slide the active project tab one slot. `active_session` is an
+                // index, so move it and keep it pointing at the same tab.
+                let from = self.active_session;
+                let to = if forward { from + 1 } else { from.wrapping_sub(1) };
+                if to < self.sessions.len() {
+                    let item = self.sessions.remove(from);
+                    self.sessions.insert(to, item);
+                    self.active_session = to;
+                    self.move_flash = Some(self.new_flash(FlashTarget::Project(self.sessions[to].id)));
+                    self.save_persisted();
+                }
+            }
+            Message::AgentPaneMoveActive { forward } => {
+                // Slide the active agent tab one slot within its session. The
+                // front pane is the one `center_tab` points at; panes are
+                // tracked by id, so reordering the Vec keeps the selection.
+                let s = &mut self.sessions[self.active_session];
+                if let crate::session::CenterTab::Claude(tid) = s.center_tab {
+                    if let Some(from) = s.panes.iter().position(|p| p.id() == tid) {
+                        let to = if forward { from + 1 } else { from.wrapping_sub(1) };
+                        if to < s.panes.len() {
+                            let item = s.panes.remove(from);
+                            s.panes.insert(to, item);
+                            self.move_flash = Some(self.new_flash(FlashTarget::Agent(tid)));
+                            self.save_persisted();
+                        }
+                    }
+                }
+            }
+            Message::TabDragReleased => {
+                // The reorder itself already happened live on each `*DragOver`;
+                // this just clears the drag state and saves the final order once.
+                let mut changed = self.dragging_session.take().is_some();
+                for s in &mut self.sessions {
+                    if s.dragging_pane.take().is_some() {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.save_persisted();
+                }
+            }
+
             // ── layout ────────────────────────────────────────────────────────
             Message::PaneResized(session_id, pane_grid::ResizeEvent { split, ratio }) => {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
@@ -1704,9 +2417,31 @@ impl Frms {
             // ── file browser ──────────────────────────────────────────────────
             Message::BrowseDir(path) => {
                 self.sessions[self.active_session].file_browser.navigate(path);
+                // Remember where this project is browsed to, so it reopens here.
+                self.save_persisted();
             }
             Message::FileBrowserRefresh => {
                 self.sessions[self.active_session].file_browser.refresh();
+            }
+            Message::ProjectRootSetHere => {
+                // Make the folder the browser is showing this project's root.
+                let idx = self.active_session;
+                let dir = self.sessions[idx].file_browser.current_dir.clone();
+                self.set_project_root(idx, dir);
+            }
+            Message::ProjectDirPickOpened(tab_idx) => {
+                // Open the directory picker rooted at the project's current base
+                // dir, tagged with its session id so the choice lands on the
+                // right project even if tabs are reordered meanwhile.
+                if let Some(s) = self.sessions.get(tab_idx) {
+                    let session_id = s.id;
+                    let mut browser = FileBrowserState::new();
+                    browser.navigate(s.working_dir.clone());
+                    self.file_picker = Some(FilePicker {
+                        browser,
+                        purpose: PickerPurpose::ProjectDir(session_id),
+                    });
+                }
             }
             Message::OpenFile(path) => {
                 let s = &mut self.sessions[self.active_session];
@@ -1897,63 +2632,63 @@ impl Frms {
             }
             Message::AgentsDialogOpened => {
                 let s = &self.sessions[self.active_session];
-                // Start on the agent that's in front: the common case is
-                // "switch this one", and "All" is one click away for the rest.
-                let front = match s.center_tab {
-                    crate::session::CenterTab::Claude(tid) => tid,
-                    _ => s.active_terminal,
-                };
-                let selected = s.panes.iter()
-                    .map(|p| p.id())
-                    .filter(|id| *id == front)
-                    .collect();
-                self.agents_dialog = Some(AgentsDialog {
+                let mut dialog = AgentsDialog {
                     session_id: s.id,
-                    selected,
+                    tab:        crate::app::AgentsTab::New,
                     choice:     None,
                     model_tool: self.prefs.default_tool,
-                    outcome:    None,
                     confirming: None,
+                    retargeting: None,
                     name:       String::new(),
+                    base_dir:   String::new(),
+                    effort:     crate::agent::Effort::default(),
+                    focus:      0,
                     refreshing: false,
                     models_status: None,
-                });
-                // Drop the caret straight into the name field: opening this
-                // dialog to start a *named* agent is the flow that needed it,
-                // and every other control here is a click anyway.
+                };
+                // The caret starts in the name field, so point the ring there too
+                // (keeps the native caret and the ring highlight in sync).
+                let targets = crate::ui::agents_dialog::focus_targets(
+                    &dialog, &self.sessions, self.prefs.default_tool,
+                    self.prefs.filter_tools_to_installed,
+                );
+                dialog.focus = targets.iter()
+                    .position(|t| *t == crate::ui::agents_dialog::AgentsFocus::Name)
+                    .unwrap_or(0);
+                self.agents_dialog = Some(dialog);
                 return iced::widget::text_input::focus(ui::agents_dialog::name_input_id());
             }
             Message::AgentsDialogClosed => {
+                // Escape backs out of the Change Model card first (it's a modal
+                // stacked over the list), then out of the dialog itself.
+                if let Some(d) = &mut self.agents_dialog {
+                    if d.retargeting.is_some() {
+                        d.retargeting = None;
+                        return Task::none();
+                    }
+                }
                 self.agents_dialog = None;
             }
-            Message::AgentsDialogPaneToggled(tid) => {
+            Message::AgentsDialogTabSelected(tab) => {
+                // Land the ring on the chosen tab button (index 0 = New, 1 =
+                // this-project, 2 = All) and clear any per-row state the other
+                // tab owned, so switching away never leaves a stray confirmation
+                // or picker open.
                 if let Some(d) = &mut self.agents_dialog {
-                    match d.selected.iter().position(|id| *id == tid) {
-                        Some(i) => { d.selected.remove(i); }
-                        None    => d.selected.push(tid),
-                    }
-                    // The tally described the previous selection.
-                    d.outcome = None;
+                    d.tab = tab;
+                    d.confirming = None;
+                    d.retargeting = None;
+                    d.focus = match tab {
+                        crate::app::AgentsTab::New     => 0,
+                        crate::app::AgentsTab::Project => 1,
+                        crate::app::AgentsTab::All     => 2,
+                    };
                 }
-            }
-            Message::AgentsDialogSelectAll(all) => {
-                let ids: Vec<TerminalId> = if all {
-                    self.agents_dialog.as_ref()
-                        .and_then(|d| self.sessions.iter().find(|s| s.id == d.session_id))
-                        .map(|s| s.panes.iter().map(|p| p.id()).collect())
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                if let Some(d) = &mut self.agents_dialog {
-                    d.selected = ids;
-                    d.outcome  = None;
-                }
+                return text_input::focus(crate::ui::focus::blur_id());
             }
             Message::AgentsDialogModelPicked(tool, model) => {
                 if let Some(d) = &mut self.agents_dialog {
-                    d.choice  = Some((tool, model));
-                    d.outcome = None;
+                    d.choice = Some((tool, model));
                 }
             }
             Message::AgentsDialogModelToolSelected(tool) => {
@@ -1966,23 +2701,75 @@ impl Frms {
                     d.name = name;
                 }
             }
-            Message::AgentsDialogApplied => {
+            Message::AgentsDialogBaseDirEdited(dir) => {
+                if let Some(d) = &mut self.agents_dialog {
+                    d.base_dir = dir;
+                }
+            }
+            Message::AgentsDialogBaseDirBrowse => {
                 let Some(d) = &self.agents_dialog else { return Task::none(); };
-                let Some((tool, model)) = d.choice else { return Task::none(); };
-                let session_id  = d.session_id;
-                let mut targets = d.selected.clone();
-                let outcome     = self.apply_model_change(session_id, &mut targets, tool, model);
-                if outcome.changed() > 0 {
-                    self.telemetry.record(crate::telemetry::Event::AgentModelChanged {
-                        tool:  tool.as_str(),
-                        count: outcome.changed(),
-                    });
-                    self.save_persisted();
+                let Some(root) = self.sessions.iter()
+                    .find(|s| s.id == d.session_id)
+                    .map(|s| s.working_dir.clone())
+                else { return Task::none(); };
+                // Start where the field already points, if it resolves to a
+                // real folder (inside the project or not); otherwise at the
+                // project root. `join` with an absolute path yields that path.
+                let start = resolve_agent_base_dir(&root, &d.base_dir)
+                    .ok()
+                    .flatten()
+                    .map(|rel| root.join(rel))
+                    .unwrap_or(root);
+                let mut browser = FileBrowserState::new();
+                browser.navigate(start);
+                self.file_picker = Some(FilePicker {
+                    browser,
+                    purpose: PickerPurpose::AgentBaseDir,
+                });
+            }
+            Message::AgentsDialogEffortPicked(effort) => {
+                if let Some(d) = &mut self.agents_dialog {
+                    d.effort = effort;
+                }
+            }
+            Message::AgentsDialogRetargetOpened(tid) => {
+                if let Some(d) = &mut self.agents_dialog {
+                    d.retargeting = Some(tid);
+                    d.confirming  = None;
+                    // The Change Model card owns the ring now; land it on the
+                    // first model rather than a stale running-list index.
+                    d.focus       = 0;
+                }
+                return text_input::focus(crate::ui::focus::blur_id());
+            }
+            Message::AgentsDialogRetargetCancelled => {
+                if let Some(d) = &mut self.agents_dialog {
+                    d.retargeting = None;
+                }
+            }
+            Message::AgentsDialogPaneModelPicked(tid, tool, model) => {
+                // Retarget just this one pane, the least disruptive way it
+                // supports (`/model` into a live CLI, or a respawn). A respawn
+                // gives the pane a new terminal id, so collapse the picker rather
+                // than leave it pointing at the old one. The pane may live in any
+                // project (the Running tab spans them all), so find its session by
+                // id rather than trusting the dialog's opening session.
+                let session_id = self.sessions.iter()
+                    .find(|s| s.panes.iter().any(|p| p.id() == tid))
+                    .map(|s| s.id);
+                if let Some(sid) = session_id {
+                    let mut targets = [tid];
+                    let outcome = self.apply_model_change(sid, &mut targets, tool, model);
+                    if outcome.changed() > 0 {
+                        self.telemetry.record(crate::telemetry::Event::AgentModelChanged {
+                            tool:  tool.as_str(),
+                            count: outcome.changed(),
+                        });
+                        self.save_persisted();
+                    }
                 }
                 if let Some(d) = &mut self.agents_dialog {
-                    // Relaunched panes came back under new ids; keep them ticked.
-                    d.selected = targets;
-                    d.outcome  = Some(outcome);
+                    d.retargeting = None;
                 }
             }
             Message::AgentsDialogRefreshModels => {
@@ -2027,20 +2814,16 @@ impl Frms {
                 }
             }
             Message::AgentsDialogPaneStopped(tid) => {
-                // Act on the session the dialog captured at open time, so a
-                // session switch behind the overlay can't redirect the stop.
-                // The tab survives — only the CLI behind it goes.
-                let sid = self.agents_dialog.as_ref().map(|d| d.session_id);
-                if let Some(s) = sid.and_then(|sid| self.sessions.iter_mut().find(|s| s.id == sid)) {
+                // Stop acts on the agent's own project, wherever it lives — the
+                // Running tab lists every project's agents. The tab survives;
+                // only the CLI behind it goes.
+                if let Some(s) = self.session_for_terminal_mut(tid) {
                     if s.stop_agent(tid) {
                         self.save_persisted();
                     }
                 }
                 if let Some(d) = &mut self.agents_dialog {
                     d.confirming = None;
-                    // Still a tab, still tickable — a stopped pane takes a new
-                    // model just as well, and starts on it.
-                    d.outcome = None;
                 }
             }
             Message::AgentRestarted(tid) => {
@@ -2050,23 +2833,319 @@ impl Frms {
                 // `spawn_visible_panes` runs after this update and starts it,
                 // the same path a first-time tab open takes.
             }
-            Message::NewDefaultAgent => {
-                let tool = self.prefs.default_tool;
-                let model = *tool.default_model();
-                // The quick shortcut is quick: no dialog, so no name to carry —
-                // the tab takes its positional label and the ✎ is there if the
-                // user wants one.
-                return self.update(Message::AgentAdded(AgentKind::Build, tool, model, None));
+            Message::AgentsFocusMove { shift } => {
+                let default_tool = self.prefs.default_tool;
+                let filter = self.prefs.filter_tools_to_installed;
+                // Compute the target list (owned, so the borrows end here), then
+                // mutate the dialog's index.
+                let next_id = {
+                    let Some(d) = &self.agents_dialog else { return Task::none(); };
+                    let targets = crate::ui::agents_dialog::focus_targets(
+                        d, &self.sessions, default_tool, filter,
+                    );
+                    if targets.is_empty() { return Task::none(); }
+                    let n = targets.len();
+                    let cur = d.focus.min(n - 1);
+                    let next = if shift { (cur + n - 1) % n } else { (cur + 1) % n };
+                    if let Some(d) = &mut self.agents_dialog { d.focus = next; }
+                    targets[next].text_input_id()
+                };
+                return match next_id {
+                    Some(id) => text_input::focus(id),
+                    None     => text_input::focus(crate::ui::focus::blur_id()),
+                };
             }
-            Message::AgentAdded(kind, tool, model, name) => {
+            Message::AgentsFocusActivate => {
+                let default_tool = self.prefs.default_tool;
+                let filter = self.prefs.filter_tools_to_installed;
+                let msg = {
+                    let Some(d) = &self.agents_dialog else { return Task::none(); };
+                    let targets = crate::ui::agents_dialog::focus_targets(
+                        d, &self.sessions, default_tool, filter,
+                    );
+                    targets.get(d.focus).copied().and_then(|t| t.activate(d))
+                };
+                if let Some(msg) = msg {
+                    return self.update(msg);
+                }
+            }
+            Message::ToolDialogOpened(token) => {
+                let dialog = match &token {
+                    Some(tok) => {
+                        // Edit: seed the form from the stored definition.
+                        let def = self.prefs.custom_tools.iter().find(|t| &t.token == tok);
+                        match def {
+                            Some(d) => ToolDialog {
+                                editing:         Some(d.token.clone()),
+                                label:           d.label.clone(),
+                                binary:          d.binary.clone(),
+                                install_command: d.install_command.clone(),
+                                login_hint:      d.login_hint.clone(),
+                                models:          d.models.iter().map(|m| ToolModelDraft {
+                                    label: m.label.clone(), cli_arg: m.cli_arg.clone(),
+                                }).collect(),
+                                focus:  0,
+                                error:  None,
+                            },
+                            // Token vanished (e.g. removed in another path) — fall
+                            // back to a blank new-tool form.
+                            None => ToolDialog::default(),
+                        }
+                    }
+                    None => ToolDialog::default(),
+                };
+                self.tool_dialog = Some(dialog);
+                return text_input::focus(ui::tool_dialog::field_input_id(ToolField::Label));
+            }
+            Message::ToolDialogClosed => {
+                self.tool_dialog = None;
+            }
+            Message::ToolDialogFieldEdited(field, value) => {
+                if let Some(d) = &mut self.tool_dialog {
+                    match field {
+                        ToolField::Label   => d.label = value,
+                        ToolField::Binary  => d.binary = value,
+                        ToolField::Install => d.install_command = value,
+                        ToolField::Login   => d.login_hint = value,
+                    }
+                }
+            }
+            Message::ToolDialogBrowseBinary => {
+                // Root the picker at the current field value's folder when it
+                // looks like a path, else home, else `/`. The tool dialog stays
+                // in `self.tool_dialog` behind the picker and reappears on choose.
+                let start = self.tool_dialog.as_ref()
+                    .map(|d| d.binary.trim().to_string())
+                    .filter(|b| b.starts_with('/'))
+                    .and_then(|b| std::path::Path::new(&b).parent().map(|p| p.to_path_buf()))
+                    .or_else(crate::port::dirs::home)
+                    .unwrap_or_else(|| std::path::PathBuf::from("/"));
+                let mut browser = FileBrowserState::new();
+                browser.navigate(start);
+                self.file_picker = Some(FilePicker {
+                    browser,
+                    purpose: PickerPurpose::ToolBinary,
+                });
+            }
+            Message::ToolDialogModelAdded => {
+                if let Some(d) = &mut self.tool_dialog {
+                    d.models.push(ToolModelDraft::default());
+                }
+            }
+            Message::ToolDialogModelRemoved(i) => {
+                if let Some(d) = &mut self.tool_dialog {
+                    if i < d.models.len() {
+                        d.models.remove(i);
+                    }
+                    // Keep the ring in range after the row count shrinks.
+                    let n = ui::tool_dialog::focus_targets(d).len();
+                    d.focus = d.focus.min(n.saturating_sub(1));
+                }
+            }
+            Message::ToolDialogModelLabelEdited(i, value) => {
+                if let Some(d) = &mut self.tool_dialog {
+                    if let Some(m) = d.models.get_mut(i) { m.label = value; }
+                }
+            }
+            Message::ToolDialogModelArgEdited(i, value) => {
+                if let Some(d) = &mut self.tool_dialog {
+                    if let Some(m) = d.models.get_mut(i) { m.cli_arg = value; }
+                }
+            }
+            Message::ToolDialogSaved => {
+                let Some(d) = &self.tool_dialog else { return Task::none(); };
+                let label  = d.label.trim().to_string();
+                let binary = d.binary.trim().to_string();
+                if label.is_empty() || binary.is_empty() {
+                    if let Some(d) = &mut self.tool_dialog {
+                        d.error = Some("A tool needs both a name and a CLI command.".into());
+                    }
+                    return Task::none();
+                }
+                // Token: keep the one being edited; otherwise derive from the name.
+                let token = match &d.editing {
+                    Some(tok) => tok.clone(),
+                    None      => crate::agent::slugify(&label),
+                };
+                if token.is_empty() {
+                    if let Some(d) = &mut self.tool_dialog {
+                        d.error = Some("The name must contain a letter or number.".into());
+                    }
+                    return Task::none();
+                }
+                // A new tool must not collide with a built-in or an existing custom
+                // token (editing keeps its own token, so that's allowed).
+                let builtin = matches!(token.as_str(), "claude" | "windsurf" | "gemini");
+                let dupe = self.prefs.custom_tools.iter().any(|t| t.token == token);
+                if d.editing.is_none() && (builtin || dupe) {
+                    if let Some(d) = &mut self.tool_dialog {
+                        d.error = Some(format!("A tool named “{label}” already exists."));
+                    }
+                    return Task::none();
+                }
+                // Build the owned definition, deriving stable model tokens.
+                let models: Vec<crate::agent::CustomModelDef> = d.models.iter()
+                    .filter(|m| !m.label.trim().is_empty())
+                    .enumerate()
+                    .map(|(i, m)| {
+                        let ml = m.label.trim().to_string();
+                        let arg = m.cli_arg.trim().to_string();
+                        let mut mtok = crate::agent::slugify(&ml);
+                        if mtok.is_empty() { mtok = crate::agent::slugify(&arg); }
+                        if mtok.is_empty() { mtok = format!("model-{}", i + 1); }
+                        crate::agent::CustomModelDef { label: ml, token: mtok, cli_arg: arg }
+                    })
+                    .collect();
+                let def = crate::agent::CustomToolDef {
+                    label, token: token.clone(), binary,
+                    install_command: d.install_command.trim().to_string(),
+                    login_hint:      d.login_hint.trim().to_string(),
+                    models,
+                };
+                // If an edit renamed the token, retire the old one first.
+                if let Some(old) = d.editing.clone() {
+                    if old != token {
+                        crate::agent::remove_custom_tool(&old);
+                        self.prefs.custom_tools.retain(|t| t.token != old);
+                    }
+                }
+                // Upsert into prefs (source of truth) and the live registry.
+                if let Some(slot) = self.prefs.custom_tools.iter_mut().find(|t| t.token == token) {
+                    *slot = def.clone();
+                } else {
+                    self.prefs.custom_tools.push(def.clone());
+                }
+                crate::agent::register_custom_tool(&def);
+                self.prefs.save();
+                self.tool_dialog = None;
+            }
+            Message::ToolRemoved(token) => {
+                crate::agent::remove_custom_tool(&token);
+                self.prefs.custom_tools.retain(|t| t.token != token);
+                // If it was the default tool, fall back to Claude Code.
+                if self.prefs.default_tool.as_str() == token {
+                    self.prefs.default_tool = crate::agent::AiTool::default();
+                }
+                self.prefs.save();
+                // Close the editor if it was open on the tool just removed.
+                if self.tool_dialog.as_ref().and_then(|d| d.editing.clone()).as_deref() == Some(token.as_str()) {
+                    self.tool_dialog = None;
+                }
+            }
+            Message::ToolFocusMove { shift } => {
+                if let Some(d) = &mut self.tool_dialog {
+                    let n = ui::tool_dialog::focus_targets(d).len();
+                    if n > 0 {
+                        d.focus = if shift {
+                            (d.focus + n - 1) % n
+                        } else {
+                            (d.focus + 1) % n
+                        };
+                    }
+                    let targets = ui::tool_dialog::focus_targets(d);
+                    return match targets.get(d.focus).and_then(|t| t.text_input_id()) {
+                        Some(id) => text_input::focus(id),
+                        None     => text_input::focus(crate::ui::focus::blur_id()),
+                    };
+                }
+            }
+            Message::ToolFocusActivate => {
+                let msg = {
+                    let Some(d) = &self.tool_dialog else { return Task::none(); };
+                    let targets = ui::tool_dialog::focus_targets(d);
+                    targets.get(d.focus).copied().and_then(|t| t.activate())
+                };
+                if let Some(msg) = msg {
+                    return self.update(msg);
+                }
+            }
+            Message::CleanupDialogOpened => {
+                self.cleanup_open = true;
+                self.cleanup_focus = 0;
+                return text_input::focus(crate::ui::focus::blur_id());
+            }
+            Message::CleanupDialogClosed => {
+                self.cleanup_open = false;
+            }
+            Message::CleanupFocusMove { shift } => {
+                // One target per row, then "Close all idle" (if any), then Close.
+                let rows = self.cleanup_rows();
+                let suggested = rows.iter()
+                    .filter(|r| r.idle >= crate::ui::cleanup_dialog::STALE_IDLE)
+                    .count();
+                let n = rows.len() + usize::from(suggested > 0) + 1;
+                let cur = self.cleanup_focus.min(n - 1);
+                self.cleanup_focus = if shift { (cur + n - 1) % n } else { (cur + 1) % n };
+            }
+            Message::CleanupFocusActivate => {
+                let rows = self.cleanup_rows();
+                let has_idle = rows.iter()
+                    .any(|r| r.idle >= crate::ui::cleanup_dialog::STALE_IDLE);
+                let i = self.cleanup_focus;
+                let msg = if i < rows.len() {
+                    Message::CleanupPaneStopped(rows[i].id)
+                } else if has_idle && i == rows.len() {
+                    Message::CleanupIdleStopped
+                } else {
+                    Message::CleanupDialogClosed
+                };
+                return self.update(msg);
+            }
+            Message::CleanupPaneStopped(tid) => {
+                // Machine-wide: the cleanup list spans every session, so find
+                // the one that owns this pane rather than assuming the active
+                // one. Stopping keeps the tab — only the CLI goes.
+                if let Some(s) = self.session_for_terminal_mut(tid) {
+                    if s.stop_agent(tid) {
+                        self.save_persisted();
+                    }
+                }
+            }
+            Message::CleanupIdleStopped => {
+                // Collect the idle panes first (can't hold a session borrow
+                // while mutating across sessions), then stop each. Same
+                // threshold the dialog highlights, so the button and the
+                // suggestion always act on the same set.
+                let threshold = crate::ui::cleanup_dialog::STALE_IDLE;
+                let idle: Vec<TerminalId> = self.sessions.iter()
+                    .flat_map(|s| s.panes.iter())
+                    .filter_map(|p| {
+                        let t = p.as_terminal()?;
+                        (p.can_stop() && t.idle() >= threshold).then_some(p.id())
+                    })
+                    .collect();
+                let mut stopped = false;
+                for tid in idle {
+                    if let Some(s) = self.session_for_terminal_mut(tid) {
+                        stopped |= s.stop_agent(tid);
+                    }
+                }
+                if stopped {
+                    self.save_persisted();
+                }
+            }
+            Message::AgentAdded(kind, tool, model, effort, name) => {
+                // The base directory comes from the dialog's field. An invalid
+                // one keeps the dialog open (its error is already showing)
+                // rather than silently starting the agent at the root.
+                let base_dir = match &self.agents_dialog {
+                    Some(d) => match resolve_agent_base_dir(
+                        &self.sessions[self.active_session].working_dir, &d.base_dir,
+                    ) {
+                        Ok(rel) => rel,
+                        Err(_)  => return Task::none(),
+                    },
+                    None => None,
+                };
                 // Adding from the Agents dialog focuses the new pane, so the
                 // dialog has served its purpose — get out of the way of it.
                 self.agents_dialog = None;
                 let new_id = self.next_terminal_id;
                 self.next_terminal_id += 1;
                 self.pane_focus_toolbox = false;
+                self.fb_focus = None;
                 let s = &mut self.sessions[self.active_session];
-                s.add_agent(new_id, kind, tool, model, name);
+                s.add_agent(new_id, kind, tool, model, effort, name, base_dir);
                 s.active_terminal = new_id;
                 s.center_tab      = crate::session::CenterTab::Claude(new_id);
                 self.telemetry.record(crate::telemetry::Event::AgentCreated { kind: kind.as_str() });
@@ -2162,7 +3241,8 @@ impl Frms {
                 // run is rooted there (captured before the mutable borrow).
                 let access = self.prefs.chat_access;
                 let Some(s) = self.session_for_terminal_mut(id) else { return Task::none(); };
-                let cwd = s.working_dir.clone();
+                let base = s.panes.iter().find(|p| p.id() == id).and_then(|p| p.base_dir().map(PathBuf::from));
+                let cwd = s.agent_dir(base.as_deref());
                 let Some(c) = s.chat_mut(id) else { return Task::none(); };
                 let text = c.input.text().trim().to_string();
                 if text.is_empty() || c.streaming {
@@ -2175,10 +3255,11 @@ impl Frms {
                 c.push_message(ChatRole::User, &text);
                 c.streaming = true;
                 let model  = c.model();
+                let effort = c.effort.cli_arg();
                 let resume = c.session_id.clone();
                 return Task::run(
                     chat_api::stream_completion(
-                        id, model, text, resume, Some(cwd), access,
+                        id, model, effort, text, resume, Some(cwd), access,
                         Message::ChatDelta,
                         Message::ChatActivity,
                         Message::ChatEnded,
@@ -2272,6 +3353,12 @@ impl Frms {
                 // Same accidental-click guard as session tabs: confirm first.
                 self.pending_close = Some(PendingClose::Claude(tid));
             }
+            Message::ClaudeSessionRestarted(tid) => {
+                // Restart throws away the running conversation, so it gets the
+                // same confirm-first guard as close; `confirm_pending_close`
+                // does the kill-and-relaunch once the user says yes.
+                self.pending_close = Some(PendingClose::RestartAgent(tid));
+            }
             Message::ClaudeRenameStarted(tid) => {
                 let sess = &self.sessions[self.active_session];
                 let draft = sess.panes.iter()
@@ -2352,6 +3439,17 @@ impl Frms {
                     // input into a pane with no PTY. No-op once it's live.
                     sess.spawn_pending(active_term);
                     if let Some(t) = sess.terminal_mut(active_term) {
+                        // Swallow a lone Ctrl+Z (0x1A) for a running agent CLI.
+                        // The pty's line discipline would turn it into SIGTSTP
+                        // and suspend the child, and there is no job-control
+                        // shell in the pane to `fg` it back — so the tab just
+                        // freezes until the user restarts it (see the tab's ↻).
+                        // Agent CLIs don't use Ctrl+Z, so dropping it is safe.
+                        // The install-guidance fallback shell (cli not ready) is
+                        // a real shell with job control, so it keeps Ctrl+Z.
+                        if s == "\x1a" && t.agent_cli_ready {
+                            return Task::none();
+                        }
                         // Snap the terminal back to the live bottom so the keystroke
                         // doesn't appear to vanish into history.
                         if let Ok(mut g) = t.grid.lock() {
@@ -2383,22 +3481,25 @@ impl Frms {
                 if let Some(idx) = self.sessions.iter()
                     .position(|s| s.panes.iter().any(|p| p.id() == id))
                 {
-                    self.active_session = idx;
-                    self.pane_focus_toolbox = false;
-                    let s = &mut self.sessions[idx];
-                    s.active_terminal          = id;
-                    s.center_tab               = crate::session::CenterTab::Claude(id);
-                    s.db_panel.focus_active    = false;
-                    s.terminals_plugin.focused = false;
-                    self.receivers.unfocus_ssh();
+                    // `focus_pane` also drops the tab-bar / header / DB rings.
+                    // Skipping that (as this arm once did) left e.g. the tab
+                    // ring armed by Ctrl+1…9 owning the keyboard: the pane
+                    // looked focused but every keystroke went to the ring.
+                    self.focus_pane(idx, id);
                     eprintln!("[copydbg] MouseDown claude id={id} ({row},{col})");
-                    if let Some(t) = s.terminal_mut(id) {
+                    if let Some(t) = self.sessions[idx].terminal_mut(id) {
                         t.begin_selection(row, col);
                     }
                 } else if let Some(idx) = self.sessions.iter()
                     .position(|s| s.terminals_plugin.has_terminal(id))
                 {
                     self.active_session = idx;
+                    // Focusing the embedded terminal drops the Terminals ring
+                    // and any chrome ring (tab bar / header / DB).
+                    self.term_focus = None;
+                    self.tab_focus = None;
+                    self.header_focus = None;
+                    self.db_focus = None;
                     let s = &mut self.sessions[idx];
                     s.terminals_plugin.select(id);
                     s.terminals_plugin.focused = true;
@@ -2410,6 +3511,12 @@ impl Frms {
                 } else if self.receivers.has_ssh(id) {
                     // Focus the clicked receiver SSH terminal and begin a
                     // selection, dropping focus from any other SSH session.
+                    // Clicking the terminal also drops the Receivers ring, so the
+                    // keyboard routes to the pane instead of walking the ring.
+                    self.recv_focus = None;
+                    self.tab_focus = None;
+                    self.header_focus = None;
+                    self.db_focus = None;
                     self.sessions[self.active_session].terminals_plugin.focused = false;
                     self.sessions[self.active_session].db_panel.focus_active    = false;
                     self.receivers.unfocus_ssh();
@@ -2497,20 +3604,6 @@ impl Frms {
                     return Task::perform(crate::clipboard::write(t), |_| Message::ClipboardWritten);
                 }
             }
-            Message::TerminalSendToNote => {
-                // Resolve the focused terminal the same way TerminalCopy does:
-                // a focused shell-plugin terminal wins, otherwise the active
-                // Claude pane.
-                let sess = &self.sessions[self.active_session];
-                let id = if sess.terminals_plugin.focused {
-                    sess.terminals_plugin.selected
-                } else {
-                    Some(sess.active_terminal)
-                };
-                if let Some(id) = id {
-                    self.selection_to_note(id);
-                }
-            }
             Message::TerminalSendToNoteFrom(id) => {
                 self.selection_to_note(id);
             }
@@ -2521,24 +3614,28 @@ impl Frms {
                 if let Some(idx) = self.sessions.iter()
                     .position(|s| s.panes.iter().any(|p| p.id() == id))
                 {
-                    self.active_session = idx;
-                    self.pane_focus_toolbox = false;
-                    let s = &mut self.sessions[idx];
-                    s.active_terminal          = id;
-                    s.center_tab               = crate::session::CenterTab::Claude(id);
-                    s.db_panel.focus_active    = false;
-                    s.terminals_plugin.focused = false;
-                    self.receivers.unfocus_ssh();
+                    self.focus_pane(idx, id);
                 } else if let Some(idx) = self.sessions.iter()
                     .position(|s| s.terminals_plugin.has_terminal(id))
                 {
                     self.active_session = idx;
+                    // Focusing the embedded terminal drops the Terminals ring
+                    // and any chrome ring (tab bar / header / DB).
+                    self.term_focus = None;
+                    self.tab_focus = None;
+                    self.header_focus = None;
+                    self.db_focus = None;
                     let s = &mut self.sessions[idx];
                     s.terminals_plugin.select(id);
                     s.terminals_plugin.focused = true;
                     s.db_panel.focus_active    = false;
                     self.receivers.unfocus_ssh();
                 } else if self.receivers.has_ssh(id) {
+                    // Focusing a receiver SSH pane drops the Receivers ring.
+                    self.recv_focus = None;
+                    self.tab_focus = None;
+                    self.header_focus = None;
+                    self.db_focus = None;
                     self.sessions[self.active_session].terminals_plugin.focused = false;
                     self.receivers.unfocus_ssh();
                     if let Some(t) = self.receivers.ssh_mut(id) { t.focused = true; }
@@ -2601,6 +3698,22 @@ impl Frms {
                     && !s.db_panel.form_collapsed
                     && s.db_panel.focus_active;
                 if db_form_focused {
+                    return if shift {
+                        iced::widget::focus_previous()
+                    } else {
+                        iced::widget::focus_next()
+                    };
+                }
+                // Profile tab: walk between the open section's text fields. Only
+                // BookStack has focusable inputs — iced's focus traversal reaches
+                // text_input only, not the pick_lists / checkboxes / sliders the
+                // other sections use — so gate on it being the open section.
+                let profile_fields = s.plugin_panel.visible
+                    && s.plugin_panel.active_tab == PluginTab::Profile
+                    && self.pane_focus_toolbox
+                    && self.expanded_profile_sections
+                        .contains(&crate::ui::plugin_panel::ProfileSection::BookStack);
+                if profile_fields {
                     return if shift {
                         iced::widget::focus_previous()
                     } else {
@@ -2868,6 +3981,7 @@ impl Frms {
                         (self.active_session + n - 1) % n
                     };
                     self.pane_focus_toolbox = false;
+                    self.fb_focus = None;
                     self.save_persisted();
                     return self.reveal_chat_panes();
                 }
@@ -2891,8 +4005,49 @@ impl Frms {
             }
             Message::ClaudeRecheck => {
                 // Re-probe; if `claude` is now installed the notice's view gate
-                // stops firing on its own. Otherwise the prompt stays up.
+                // stops firing on its own. Otherwise the prompt stays up. Drop
+                // any cached host-PATH result first so a tool installed since
+                // launch (e.g. in a terminal) is actually seen.
+                crate::port::shell::forget_on_path("claude");
                 self.claude_installed = crate::session::claude_on_path();
+            }
+            Message::ClaudeInstallRequested => {
+                // User consented to the install. Show the running state and run
+                // the user-local installer off the UI thread.
+                self.claude_install = Some(crate::claude_setup::Install::Running);
+                return Task::perform(
+                    crate::claude_setup::install(),
+                    Message::ClaudeInstallFinished,
+                );
+            }
+            Message::ClaudeInstallFinished(result) => {
+                // Re-probe (install dropped `claude` into ~/.local/bin). Clear
+                // the cached host-PATH miss first, or the Flatpak probe would
+                // keep reporting it absent.
+                crate::port::shell::forget_on_path("claude");
+                self.claude_installed = crate::session::claude_on_path();
+                match result {
+                    Ok(_) if self.claude_installed => {
+                        // Done — the view gate closes on its own. Nudge the user
+                        // to sign in, which happens on the first Build pane.
+                        self.claude_install = None;
+                        crate::port::notify::send(
+                            "Claude Code installed",
+                            "Open a Build pane to sign in (Claude Pro/Max — no API key).",
+                        );
+                    }
+                    Ok(log) => {
+                        // Script reported success but `claude` still isn't
+                        // resolvable — surface the log so the user can see why.
+                        self.claude_install = Some(crate::claude_setup::Install::Failed(
+                            format!("Installed, but 'claude' isn't on your PATH yet.\n\n{log}"),
+                        ));
+                    }
+                    Err(log) => {
+                        self.claude_install =
+                            Some(crate::claude_setup::Install::Failed(log));
+                    }
+                }
             }
 
             // ── stats ─────────────────────────────────────────────────────────
@@ -2990,6 +4145,147 @@ impl Frms {
                     self.rescan_docs();
                 }
                 self.save_persisted();
+            }
+            Message::PluginTabJump(tab) => {
+                // Keyboard jump to a toolbox tool. Open the panel on that tab
+                // and make it the focus stop; re-pressing the same chord closes
+                // it (mirrors clicking the already-active tab). In a split panel
+                // the chord just selects the top slot's plugin — never closes.
+                let closed = {
+                    let p = &mut self.sessions[self.active_session].plugin_panel;
+                    let toggle_closed = !p.split && p.visible && p.active_tab == tab;
+                    if toggle_closed {
+                        p.visible  = false;
+                        p.expanded = false;
+                    } else {
+                        p.visible = true;
+                        p.set_tab(PluginSlot::Top, tab);
+                    }
+                    toggle_closed
+                };
+                if closed {
+                    self.pane_focus_toolbox = false;
+                    self.profile_focus = None;
+                    self.fb_focus = None;
+                    self.docs_focus = None;
+                    self.recv_focus = None;
+                    self.term_focus = None;
+                    self.tab_focus = None;
+                    self.header_focus = None;
+                    self.db_focus = None;
+                } else {
+                    self.pane_focus_toolbox = true;
+                    if tab == PluginTab::Docs {
+                        self.rescan_docs();
+                    }
+                    // Landing on the Profile with a ring-section already open
+                    // picks up the keyboard ring; any other tab drops it.
+                    self.profile_focus = if tab == PluginTab::Profile
+                        && crate::ui::plugin_panel::ring_section(
+                            &self.expanded_profile_sections, &self.prefs,
+                        ).is_some()
+                    {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                    // Likewise arm the Notes ring (on + New) when jumping to Notes.
+                    self.notes_focus = (tab == PluginTab::Notes).then_some(0);
+                    self.notes_editing_body = false;
+                    // …and the Docs ring (on Search) when jumping to Docs.
+                    self.docs_focus = (tab == PluginTab::Docs).then_some(0);
+                    // …and the Receivers ring (on + Client) when jumping there.
+                    // Drop any focused SSH pane so the ring owns the keyboard.
+                    self.recv_focus = (tab == PluginTab::Receivers).then_some(0);
+                    if tab == PluginTab::Receivers {
+                        self.receivers.unfocus_ssh();
+                    }
+                    // …and the Terminals ring (on + New) when jumping there.
+                    // Drop the embedded terminal's focus so the ring owns keys.
+                    self.term_focus = (tab == PluginTab::Terminals).then_some(0);
+                    if tab == PluginTab::Terminals {
+                        self.sessions[self.active_session].terminals_plugin.focused = false;
+                    }
+                    // Entering the toolbox leaves the chrome / DB rings.
+                    self.tab_focus = None;
+                    self.header_focus = None;
+                    self.db_focus = None;
+                    // Entering the toolbox leaves the file-browser ring.
+                    self.fb_focus = None;
+                }
+                self.save_persisted();
+            }
+            Message::ProfileSectionJump(section) => {
+                use crate::ui::plugin_panel::ProfileSection;
+                // Already parked on just this section, Profile up? Collapse it,
+                // so the same chord toggles the section open and shut.
+                let on_profile = {
+                    let p = &self.sessions[self.active_session].plugin_panel;
+                    p.visible && !p.split && p.active_tab == PluginTab::Profile
+                };
+                let only_this = self.expanded_profile_sections.len() == 1
+                    && self.expanded_profile_sections.contains(&section);
+                if on_profile && only_this {
+                    self.expanded_profile_sections.clear();
+                    self.pane_focus_toolbox = true;
+                    self.profile_focus = None;
+                    self.save_persisted();
+                    return Task::none();
+                }
+                // Otherwise: open the panel on Profile, expand just this section
+                // (single-open keeps Tab scoped to it), focus its first field.
+                {
+                    let p = &mut self.sessions[self.active_session].plugin_panel;
+                    p.visible = true;
+                    p.set_tab(PluginSlot::Top, PluginTab::Profile);
+                }
+                self.pane_focus_toolbox = true;
+                self.expanded_profile_sections.clear();
+                self.expanded_profile_sections.insert(section);
+                // Ring sections start the keyboard ring on their first control;
+                // BookStack hands off to native text focus, Shortcuts has none.
+                self.profile_focus = if crate::ui::plugin_panel::section_controls(section, &self.prefs).is_empty() {
+                    None
+                } else {
+                    Some(0)
+                };
+                self.save_persisted();
+                if section == ProfileSection::BookStack {
+                    return text_input::focus(text_input::Id::new(
+                        crate::ui::plugin_panel::BOOKSTACK_URL_INPUT,
+                    ));
+                }
+            }
+            Message::ProfileFocusMove { forward } => {
+                // Walk the ring within the open section, wrapping. The index is
+                // clamped to the live control count so a section whose length
+                // changed (a tool finished installing) can't strand the cursor.
+                match crate::ui::plugin_panel::ring_section(&self.expanded_profile_sections, &self.prefs) {
+                    Some(sec) => {
+                        let n = crate::ui::plugin_panel::section_controls(sec, &self.prefs).len();
+                        if n == 0 {
+                            self.profile_focus = None;
+                        } else {
+                            let cur = self.profile_focus.unwrap_or(0).min(n - 1);
+                            let next = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
+                            self.profile_focus = Some(next);
+                        }
+                    }
+                    None => self.profile_focus = None,
+                }
+            }
+            Message::ProfileFocusAdjust { forward } => {
+                if let Some(ctrl) = self.focused_profile_control() {
+                    return self.profile_adjust(ctrl, forward);
+                }
+            }
+            Message::ProfileFocusActivate => {
+                if let Some(ctrl) = self.focused_profile_control() {
+                    return self.profile_activate(ctrl);
+                }
+            }
+            Message::ProfileFocusClear => {
+                self.profile_focus = None;
             }
             Message::PluginTabHidden(tab) => {
                 let panel = &mut self.sessions[self.active_session].plugin_panel;
@@ -3130,6 +4426,9 @@ impl Frms {
                 self.rescan_docs();
             }
             Message::DocsOpen => {
+                // Arm the ring on the Search stop (index 0), so from the search
+                // field Tab walks the rest of the tab.
+                self.docs_focus = Some(0);
                 return self.open_plugin_tab(PluginTab::Docs, crate::ui::docs_panel::DOCS_SEARCH_INPUT);
             }
 
@@ -3141,6 +4440,10 @@ impl Frms {
                 self.notes.search.clear();
             }
             Message::NotesSearchOpen => {
+                // Arm the ring on the Search stop (index 1: + New, then Search),
+                // so from the search field Tab walks the rest of the panel.
+                self.notes_focus = Some(1);
+                self.notes_editing_body = false;
                 return self.open_plugin_tab(
                     PluginTab::Notes,
                     crate::ui::plugin_panel::NOTES_SEARCH_INPUT,
@@ -3153,12 +4456,39 @@ impl Frms {
                 // A fresh note is empty, so a standing search would filter it
                 // straight back out of the list it was just added to.
                 self.notes.search.clear();
+                self.new_note_open = false;
                 self.notes.create(project);
                 // Drop the keyboard cursor into the Title field so the user
                 // can name the new note, then Tab/Enter into the body.
                 return text_input::focus(
                     text_input::Id::new(crate::ui::plugin_panel::NOTES_TITLE_INPUT),
                 );
+            }
+            Message::NotesNewOpened => {
+                self.new_note_open = true;
+                self.new_note_focus = 0;
+                // Clear any field caret behind the modal so Enter/Space activate
+                // the focused option rather than typing/submitting elsewhere.
+                return text_input::focus(crate::ui::focus::blur_id());
+            }
+            Message::NotesNewChooserClosed => {
+                self.new_note_open = false;
+            }
+            Message::NotesNewFocusMove { shift } => {
+                // 0 Text note · 1 Spec · 2 Cancel.
+                let n = 3;
+                self.new_note_focus = if shift {
+                    (self.new_note_focus + n - 1) % n
+                } else {
+                    (self.new_note_focus + 1) % n
+                };
+            }
+            Message::NotesNewFocusActivate => {
+                return self.update(match self.new_note_focus {
+                    0 => Message::NotesNew,
+                    1 => Message::SpecDialogOpened,
+                    _ => Message::NotesNewChooserClosed,
+                });
             }
             Message::NotesSelected(id) => {
                 self.notes.select(id);
@@ -3173,9 +4503,373 @@ impl Frms {
             }
             Message::NotesFocusBody => {
                 self.notes.naming = false;
+                // The ring handed off to the body: Tab now indents it, and Esc
+                // steps back to the Title stop (see NotesFocusClear).
+                self.notes_editing_body = true;
                 // The body text_editor is the next focusable widget after the
                 // Title field — it registers no Id, so step rather than jump.
                 return iced::widget::focus_next();
+            }
+            Message::NotesFocusMove { forward } => {
+                self.notes_editing_body = false;
+                let project = self.active_project();
+                let targets = crate::ui::plugin_panel::notes_focus_targets(
+                    &self.notes, project.as_deref(),
+                );
+                if targets.is_empty() { return Task::none(); }
+                let n = targets.len();
+                let cur = self.notes_focus.unwrap_or(0).min(n - 1);
+                let next = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
+                self.notes_focus = Some(next);
+                return match targets[next].text_input_id() {
+                    Some(id) => text_input::focus(id),
+                    None     => text_input::focus(crate::ui::focus::blur_id()),
+                };
+            }
+            Message::NotesFocusActivate => {
+                let project = self.active_project();
+                let targets = crate::ui::plugin_panel::notes_focus_targets(
+                    &self.notes, project.as_deref(),
+                );
+                let Some(target) = self.notes_focus.and_then(|i| targets.get(i).cloned())
+                else { return Task::none(); };
+                // The category pick_list can't be opened by key, so Enter cycles
+                // it to the next option (General → each category → + New…).
+                if target == crate::ui::plugin_panel::NotesFocus::CatPick {
+                    let mut options = vec![crate::notes::CategoryChoice::Uncategorized];
+                    options.extend(
+                        self.notes.categories_in(project.as_deref())
+                            .into_iter().map(crate::notes::CategoryChoice::Named),
+                    );
+                    options.push(crate::notes::CategoryChoice::NewCategory);
+                    let current = self.notes.selected
+                        .and_then(|id| self.notes.notes.iter().find(|n| n.id == id))
+                        .and_then(|n| n.category.clone());
+                    let pos = current
+                        .and_then(|c| options.iter()
+                            .position(|o| *o == crate::notes::CategoryChoice::Named(c.clone())))
+                        .unwrap_or(0);
+                    let next = options[(pos + 1) % options.len()].clone();
+                    return self.update(Message::NotesCategorySelected(next));
+                }
+                if let Some(m) = target.activate(self.notes.selected) {
+                    return self.update(m);
+                }
+            }
+            Message::NotesFocusClear => {
+                if self.notes_editing_body {
+                    // Step out of the body back to the Title stop of the ring.
+                    self.notes_editing_body = false;
+                    let project = self.active_project();
+                    let targets = crate::ui::plugin_panel::notes_focus_targets(
+                        &self.notes, project.as_deref(),
+                    );
+                    self.notes_focus = targets.iter()
+                        .position(|t| *t == crate::ui::plugin_panel::NotesFocus::Title);
+                    return text_input::focus(
+                        text_input::Id::new(crate::ui::plugin_panel::NOTES_TITLE_INPUT),
+                    );
+                }
+                self.notes_focus = None;
+            }
+            Message::FbFocusMove { forward } => {
+                let targets = crate::ui::file_browser::focus_targets(
+                    &self.sessions[self.active_session].file_browser,
+                );
+                if targets.is_empty() { return Task::none(); }
+                let n = targets.len();
+                let cur = self.fb_focus.unwrap_or(0).min(n - 1);
+                let next = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
+                self.fb_focus = Some(next);
+                return match targets[next].text_input_id() {
+                    Some(id) => text_input::focus(id),
+                    None     => text_input::focus(crate::ui::focus::blur_id()),
+                };
+            }
+            Message::FbFocusActivate => {
+                let browser = &self.sessions[self.active_session].file_browser;
+                let targets = crate::ui::file_browser::focus_targets(browser);
+                let Some(target) = self.fb_focus.and_then(|i| targets.get(i).cloned())
+                else { return Task::none(); };
+                if let Some(m) = target.activate(browser) {
+                    return self.update(m);
+                }
+            }
+            Message::FbFocusClear => {
+                self.fb_focus = None;
+            }
+            Message::DocsFocusMove { forward } => {
+                let now = std::time::SystemTime::now();
+                let targets = crate::ui::docs_panel::focus_targets(
+                    &self.sessions[self.active_session].docs, now,
+                );
+                if targets.is_empty() { return Task::none(); }
+                let n = targets.len();
+                let cur = self.docs_focus.unwrap_or(0).min(n - 1);
+                let next = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
+                self.docs_focus = Some(next);
+                return match targets[next].text_input_id() {
+                    Some(id) => text_input::focus(id),
+                    None     => text_input::focus(crate::ui::focus::blur_id()),
+                };
+            }
+            Message::DocsFocusActivate => {
+                use crate::ui::docs_panel::DocsFocus;
+                let now = std::time::SystemTime::now();
+                let targets = crate::ui::docs_panel::focus_targets(
+                    &self.sessions[self.active_session].docs, now,
+                );
+                let Some(target) = self.docs_focus.and_then(|i| targets.get(i).cloned())
+                else { return Task::none(); };
+                // The pick-lists can't be opened by key, so Enter cycles each to
+                // its next option (mirroring the Notes category pick-list).
+                match target {
+                    DocsFocus::Date => {
+                        let docs = &self.sessions[self.active_session].docs;
+                        let all = crate::docs::DateFilter::ALL;
+                        let pos = all.iter().position(|d| *d == docs.date).unwrap_or(0);
+                        let next = all[(pos + 1) % all.len()];
+                        return self.update(Message::DocsDateChanged(next));
+                    }
+                    DocsFocus::Sort => {
+                        let docs = &self.sessions[self.active_session].docs;
+                        let all = crate::docs::SortBy::ALL;
+                        let pos = all.iter().position(|s| *s == docs.sort).unwrap_or(0);
+                        let next = all[(pos + 1) % all.len()];
+                        return self.update(Message::DocsSortChanged(next));
+                    }
+                    _ => {
+                        if let Some(m) = target.activate() {
+                            return self.update(m);
+                        }
+                    }
+                }
+            }
+            Message::DocsFocusClear => {
+                self.docs_focus = None;
+            }
+            Message::RecvFocusMove { forward } => {
+                let idx = self.active_session;
+                let ctx = crate::ui::plugin_panel::ReceiverCtx {
+                    state:        &self.receivers,
+                    db_connected: self.sessions[idx].db_panel.client.is_some(),
+                    db_tables:    &self.sessions[idx].db_panel.tables,
+                    font_scale:   self.prefs.terminal_font_scale,
+                };
+                let targets = crate::ui::receivers_panel::focus_targets(&ctx);
+                if targets.is_empty() { return Task::none(); }
+                let n = targets.len();
+                let cur = self.recv_focus.unwrap_or(0).min(n - 1);
+                let next = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
+                let id = targets[next].text_input_id();
+                self.recv_focus = Some(next);
+                return match id {
+                    Some(id) => text_input::focus(id),
+                    None     => text_input::focus(crate::ui::focus::blur_id()),
+                };
+            }
+            Message::RecvFocusActivate => {
+                let idx = self.active_session;
+                let ctx = crate::ui::plugin_panel::ReceiverCtx {
+                    state:        &self.receivers,
+                    db_connected: self.sessions[idx].db_panel.client.is_some(),
+                    db_tables:    &self.sessions[idx].db_panel.tables,
+                    font_scale:   self.prefs.terminal_font_scale,
+                };
+                let targets = crate::ui::receivers_panel::focus_targets(&ctx);
+                let target = self.recv_focus.and_then(|i| targets.get(i).cloned());
+                let msg = target.and_then(|t| {
+                    t.activate(&self.receivers, &self.sessions[idx].db_panel.tables)
+                });
+                if let Some(m) = msg {
+                    return self.update(m);
+                }
+            }
+            Message::RecvFocusClear => {
+                self.recv_focus = None;
+            }
+            Message::TermFocusMove { forward } => {
+                let targets = crate::ui::plugin_panel::terminals_focus_targets(
+                    &self.sessions[self.active_session].terminals_plugin,
+                );
+                if targets.is_empty() { return Task::none(); }
+                let n = targets.len();
+                let cur = self.term_focus.unwrap_or(0).min(n - 1);
+                let next = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
+                self.term_focus = Some(next);
+                return match targets[next].text_input_id() {
+                    Some(id) => text_input::focus(id),
+                    None     => text_input::focus(crate::ui::focus::blur_id()),
+                };
+            }
+            Message::TermFocusActivate => {
+                let terms = &self.sessions[self.active_session].terminals_plugin;
+                let targets = crate::ui::plugin_panel::terminals_focus_targets(terms);
+                let msg = self.term_focus
+                    .and_then(|i| targets.get(i).cloned())
+                    .and_then(|t| t.activate(terms));
+                if let Some(m) = msg {
+                    return self.update(m);
+                }
+            }
+            Message::TermFocusClear => {
+                self.term_focus = None;
+            }
+            Message::TabFocusMove { forward } => {
+                let targets = crate::ui::session_bar::focus_targets(
+                    &self.sessions, &self.renaming_session,
+                );
+                if targets.is_empty() { return Task::none(); }
+                let n = targets.len();
+                let cur = self.tab_focus.unwrap_or(0).min(n - 1);
+                let next = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
+                self.tab_focus = Some(next);
+                return match targets[next].text_input_id() {
+                    Some(id) => text_input::focus(id),
+                    None     => text_input::focus(crate::ui::focus::blur_id()),
+                };
+            }
+            Message::TabFocusActivate => {
+                use crate::ui::session_bar::TabFocus;
+                let targets = crate::ui::session_bar::focus_targets(
+                    &self.sessions, &self.renaming_session,
+                );
+                let Some(target) = self.tab_focus.and_then(|i| targets.get(i).cloned())
+                else { return Task::none(); };
+                let Some(m) = target.activate(&self.sessions) else { return Task::none(); };
+                let task = self.update(m);
+                // The activation may have swapped a tab's control set (starting or
+                // ending an inline rename), so re-anchor the ring onto a sensible
+                // stop rather than leaving the index pointing at a shifted slot.
+                let anchor = match target {
+                    TabFocus::Rename(i)                          => Some(TabFocus::RenameInput(i)),
+                    TabFocus::RenameConfirm(i) | TabFocus::RenameCancel(i) => Some(TabFocus::Select(i)),
+                    _ => None,
+                };
+                if let Some(a) = anchor {
+                    let targets = crate::ui::session_bar::focus_targets(
+                        &self.sessions, &self.renaming_session,
+                    );
+                    if let Some(pos) = targets.iter().position(|t| *t == a) {
+                        self.tab_focus = Some(pos);
+                    }
+                }
+                return task;
+            }
+            Message::TabFocusClear => {
+                self.tab_focus = None;
+            }
+            Message::HeaderFocusMove { forward } => {
+                let targets = crate::ui::header::focus_targets(self.header_collapsed);
+                if targets.is_empty() { return Task::none(); }
+                let n = targets.len();
+                let cur = self.header_focus.unwrap_or(0).min(n - 1);
+                let next = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
+                self.header_focus = Some(next);
+                // The header has no text fields — blur every field so Enter/Space
+                // activate the focused button rather than typing.
+                return text_input::focus(crate::ui::focus::blur_id());
+            }
+            Message::HeaderFocusActivate => {
+                use crate::ui::header::HeaderFocus;
+                let targets = crate::ui::header::focus_targets(self.header_collapsed);
+                let Some(target) = self.header_focus.and_then(|i| targets.get(i).copied())
+                else { return Task::none(); };
+                // The refresh-interval pick-list can't be key-opened, so Enter
+                // cycles it to the next option (like the other pick-list rings).
+                if target == HeaderFocus::Interval {
+                    let all = crate::stats::RefreshInterval::ALL;
+                    let pos = all.iter().position(|i| *i == self.stats_refresh_interval).unwrap_or(0);
+                    let next = all[(pos + 1) % all.len()];
+                    return self.update(Message::StatsRefreshIntervalChanged(next));
+                }
+                if let Some(m) = target.activate() {
+                    return self.update(m);
+                }
+            }
+            Message::HeaderFocusClear => {
+                self.header_focus = None;
+            }
+            Message::DbFocusMove { forward } => {
+                let creds = self.prefs.cloud_sql_credentials.clone();
+                let targets = crate::ui::db_panel::focus_targets(
+                    &self.sessions[self.active_session].db_panel, &creds,
+                );
+                if targets.is_empty() { return Task::none(); }
+                let n = targets.len();
+                let cur = self.db_focus.unwrap_or(0).min(n - 1);
+                let next = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
+                let id = targets[next].text_input_id();
+                self.db_focus = Some(next);
+                return match id {
+                    Some(id) => text_input::focus(id),
+                    None     => text_input::focus(crate::ui::focus::blur_id()),
+                };
+            }
+            Message::DbFocusActivate => {
+                let creds = self.prefs.cloud_sql_credentials.clone();
+                let panel = &self.sessions[self.active_session].db_panel;
+                let targets = crate::ui::db_panel::focus_targets(panel, &creds);
+                let msg = self.db_focus
+                    .and_then(|i| targets.get(i).cloned())
+                    .and_then(|t| t.activate(panel));
+                if let Some(m) = msg {
+                    return self.update(m);
+                }
+            }
+            Message::DbFocusClear => {
+                self.db_focus = None;
+            }
+            Message::NsFocusMove { shift } => {
+                let can_cancel = !self.sessions.is_empty();
+                let targets = crate::ui::new_session_dialog::focus_targets(
+                    &self.new_session_file_browser, can_cancel,
+                );
+                if targets.is_empty() { return Task::none(); }
+                let n = targets.len();
+                let cur = self.new_session_focus.min(n - 1);
+                self.new_session_focus = if shift { (cur + n - 1) % n } else { (cur + 1) % n };
+                return match targets[self.new_session_focus].text_input_id() {
+                    Some(id) => text_input::focus(id),
+                    None     => text_input::focus(crate::ui::focus::blur_id()),
+                };
+            }
+            Message::NsFocusActivate => {
+                let can_cancel = !self.sessions.is_empty();
+                let targets = crate::ui::new_session_dialog::focus_targets(
+                    &self.new_session_file_browser, can_cancel,
+                );
+                let msg = targets.get(self.new_session_focus).copied()
+                    .and_then(|t| t.activate(&self.new_session_file_browser));
+                if let Some(m) = msg {
+                    return self.update(m);
+                }
+            }
+            Message::NsFocusClose => {
+                // Esc cancels only when there's a session to fall back to — at
+                // launch (no sessions) the user must pick something.
+                if !self.sessions.is_empty() {
+                    return self.update(Message::NewSessionCancelled);
+                }
+            }
+            Message::PrefsFocusMove { shift } => {
+                let targets = crate::ui::prefs_dialog::focus_targets(&self.prefs_file_browser);
+                if targets.is_empty() { return Task::none(); }
+                let n = targets.len();
+                let cur = self.prefs_focus.min(n - 1);
+                self.prefs_focus = if shift { (cur + n - 1) % n } else { (cur + 1) % n };
+                return match targets[self.prefs_focus].text_input_id() {
+                    Some(id) => text_input::focus(id),
+                    None     => text_input::focus(crate::ui::focus::blur_id()),
+                };
+            }
+            Message::PrefsFocusActivate => {
+                let targets = crate::ui::prefs_dialog::focus_targets(&self.prefs_file_browser);
+                let msg = targets.get(self.prefs_focus).copied()
+                    .and_then(|t| t.activate(&self.prefs_file_browser));
+                if let Some(m) = msg {
+                    return self.update(m);
+                }
             }
             Message::NotesTitleEdited(s) => {
                 self.notes.edit_title(s);
@@ -3308,6 +5002,233 @@ impl Frms {
             Message::NotesDismissAllImports => {
                 self.notes.dismiss_all_pending();
             }
+
+            // ── New Spec dialog ───────────────────────────────────────────────
+            Message::SpecDialogOpened => {
+                self.new_note_open = false;
+                let mut d = SpecDialog::new();
+                // Pre-point the project field at the current project, so the
+                // common case (ground the draft in this repo) needs no browsing.
+                d.project_dir = self.active_project().unwrap_or_default();
+                self.spec_dialog = Some(d);
+                // Drop the caret into the title field so a keyboard user can
+                // start typing (and Enter there creates the spec).
+                return text_input::focus(ui::spec_dialog::title_input_id());
+            }
+            Message::SpecDialogClosed => {
+                self.spec_dialog = None;
+            }
+            Message::SpecSectionToggled(key) => {
+                if let Some(d) = &mut self.spec_dialog {
+                    match d.selected.iter().position(|k| *k == key) {
+                        Some(i) => { d.selected.remove(i); }
+                        None    => d.selected.push(key),
+                    }
+                }
+            }
+            Message::SpecSectionsCleared => {
+                if let Some(d) = &mut self.spec_dialog { d.selected.clear(); }
+            }
+            Message::SpecPresetToggled(preset) => {
+                if let Some(d) = &mut self.spec_dialog {
+                    if preset == crate::spec::SpecPreset::Part3d {
+                        d.show_3d = true;
+                    }
+                    let keys = preset.keys();
+                    // A preset reads as "on" when all of its sections are ticked.
+                    // Toggling it then removes exactly its set, or adds whatever
+                    // of it is missing — so presets union cleanly and overlap on
+                    // shared sections (e.g. Overview) without fighting.
+                    let all_present = keys.iter().all(|k| d.selected.iter().any(|s| s == k));
+                    if all_present {
+                        d.selected.retain(|s| !keys.iter().any(|k| k == s));
+                    } else {
+                        for k in keys {
+                            if !d.selected.iter().any(|s| s == k) {
+                                d.selected.push(k.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Message::SpecTitleEdited(s) => {
+                if let Some(d) = &mut self.spec_dialog { d.title = s; }
+            }
+            Message::SpecCustomInput(s) => {
+                if let Some(d) = &mut self.spec_dialog { d.custom_input = s; }
+            }
+            Message::SpecCustomAdded => {
+                if let Some(d) = &mut self.spec_dialog {
+                    let heading = d.custom_input.trim().to_string();
+                    if !heading.is_empty() && !d.custom.iter().any(|h| h == &heading) {
+                        d.custom.push(heading);
+                    }
+                    d.custom_input.clear();
+                }
+            }
+            Message::SpecCustomRemoved(i) => {
+                if let Some(d) = &mut self.spec_dialog {
+                    if i < d.custom.len() { d.custom.remove(i); }
+                }
+            }
+            Message::SpecSynopsisEdited(s) => {
+                if let Some(d) = &mut self.spec_dialog { d.synopsis = s; }
+            }
+            Message::SpecProjectAccessToggled(on) => {
+                if let Some(d) = &mut self.spec_dialog { d.project_access = on; }
+            }
+            Message::SpecProjectDirEdited(s) => {
+                if let Some(d) = &mut self.spec_dialog { d.project_dir = s; }
+            }
+            Message::SpecBrowseProjectDir => {
+                // Root the folder picker at the current project-dir field when
+                // it's a real directory, else the home/working dir. The spec
+                // dialog stays open underneath — the picker renders over it and
+                // hands the chosen folder back through FilePickerChoose.
+                let start = self.spec_dialog.as_ref()
+                    .map(|d| std::path::PathBuf::from(&d.project_dir))
+                    .filter(|p| p.is_dir())
+                    .or_else(|| self.active_project().map(std::path::PathBuf::from))
+                    .unwrap_or_else(|| {
+                        self.sessions.get(self.active_session)
+                            .map(|s| s.working_dir.clone())
+                            .unwrap_or_else(std::env::temp_dir)
+                    });
+                let mut browser = FileBrowserState::new();
+                browser.navigate(start);
+                self.file_picker = Some(FilePicker {
+                    browser,
+                    purpose: PickerPurpose::SpecProjectDir,
+                });
+            }
+            Message::SpecDraftRequested => {
+                let Some(d) = &mut self.spec_dialog else { return Task::none(); };
+                // Nothing to draft from, or already running.
+                if d.synopsis.trim().is_empty() || d.drafting {
+                    return Task::none();
+                }
+                let prompt = crate::spec::draft_prompt(
+                    &d.title, &d.synopsis, &d.selected, &d.custom, d.project_access,
+                );
+                // Project grounding is expressed purely through the working dir:
+                // read-only access against the chosen folder, or a temp dir when
+                // ungrounded (or the folder doesn't exist). No file is written.
+                let cwd = if d.project_access {
+                    let p = std::path::PathBuf::from(d.project_dir.trim());
+                    p.is_dir().then_some(p)
+                } else {
+                    None
+                };
+                d.drafting = true;
+                d.pulse    = 0.0;
+                d.draft    = Some(String::new());
+                d.status   = Some("Drafting with Claude…".to_string());
+                return Task::run(
+                    chat_api::stream_completion(
+                        0, // no pane — the dialog owns this stream
+                        "claude-opus-4-8",
+                        None,
+                        prompt,
+                        None,
+                        cwd,
+                        crate::chat_api::ChatAccess::ReadOnly,
+                        |_id, chunk| Message::SpecDraftDelta(chunk),
+                        |_id, line|  Message::SpecDraftActivity(line),
+                        |_id, res|   Message::SpecDraftEnded(res),
+                    ),
+                    |m| m,
+                );
+            }
+            Message::SpecDraftDelta(chunk) => {
+                if let Some(d) = &mut self.spec_dialog {
+                    d.draft.get_or_insert_with(String::new).push_str(&chunk);
+                }
+                // Keep the preview pinned to the newest text as it streams in.
+                return scrollable::snap_to(
+                    spec_draft_scroll_id(), scrollable::RelativeOffset::END,
+                );
+            }
+            Message::SpecDraftPulse => {
+                if let Some(d) = &mut self.spec_dialog {
+                    // Wrap within a full period so the f32 never grows unbounded.
+                    d.pulse = (d.pulse + 0.35) % std::f32::consts::TAU;
+                }
+            }
+            Message::SpecFocusMove { shift } => {
+                let claude = crate::session::claude_on_path();
+                let Some(d) = &mut self.spec_dialog else { return Task::none(); };
+                let targets = crate::ui::spec_dialog::focus_targets(d, claude);
+                if targets.is_empty() { return Task::none(); }
+                let n = targets.len();
+                let cur = d.focus.min(n - 1);
+                d.focus = if shift { (cur + n - 1) % n } else { (cur + 1) % n };
+                // Put the real caret where the ring landed: into a text field's
+                // own input, or onto the blur id (no such widget) to clear it so
+                // the focused button reads Enter/Space as "activate".
+                return match targets[d.focus].text_input_id() {
+                    Some(id) => text_input::focus(id),
+                    None     => text_input::focus(crate::ui::focus::blur_id()),
+                };
+            }
+            Message::SpecFocusActivate => {
+                let claude = crate::session::claude_on_path();
+                let Some(d) = &self.spec_dialog else { return Task::none(); };
+                let targets = crate::ui::spec_dialog::focus_targets(d, claude);
+                let Some(target) = targets.get(d.focus).copied() else { return Task::none(); };
+                // Reuse each control's own message, so the ring and the mouse
+                // path stay identical.
+                if let Some(msg) = target.activate(d) {
+                    return self.update(msg);
+                }
+            }
+            Message::SpecDraftActivity(line) => {
+                if let Some(d) = &mut self.spec_dialog {
+                    if d.drafting { d.status = Some(line); }
+                }
+            }
+            Message::SpecDraftEnded(res) => {
+                if let Some(d) = &mut self.spec_dialog {
+                    d.drafting = false;
+                    match res {
+                        Ok(_) => {
+                            // Keep the accumulated draft; clear the progress line
+                            // unless the stream produced nothing.
+                            if d.draft.as_deref().unwrap_or("").trim().is_empty() {
+                                d.draft  = None;
+                                d.status = Some("The draft came back empty — try again.".to_string());
+                            } else {
+                                d.status = None;
+                            }
+                        }
+                        Err(e) => {
+                            d.status = Some(format!("Draft failed: {e}"));
+                        }
+                    }
+                }
+                // Settle the preview at the end of the finished draft.
+                return scrollable::snap_to(
+                    spec_draft_scroll_id(), scrollable::RelativeOffset::END,
+                );
+            }
+            Message::SpecCreated(use_draft) => {
+                let Some(d) = self.spec_dialog.take() else { return Task::none(); };
+                let body = if use_draft {
+                    d.draft.clone().unwrap_or_default()
+                } else {
+                    crate::spec::build_skeleton(&d.title, &d.selected, &d.custom)
+                };
+                let project = self.active_project();
+                self.notes.search.clear();
+                self.notes.create_spec(&d.title, &body, project);
+                // Make sure the Notes tab is the one on screen so the new spec
+                // is visible. The body is a text_editor (not focusable by id in
+                // iced 0.13), so land the caret in the title field.
+                return self.open_plugin_tab(
+                    PluginTab::Notes,
+                    crate::ui::plugin_panel::NOTES_TITLE_INPUT,
+                );
+            }
+
             Message::NotesPromptAgent => {
                 // Prefer the highlighted selection; fall back to the whole note
                 // body when nothing is highlighted so the button is never a
@@ -3398,6 +5319,9 @@ impl Frms {
             Message::TerminalPluginFocusTerminal => {
                 // Blur the Name field (focus an id no widget owns) and route
                 // keyboard input into the selected terminal.
+                // Handing keys to the terminal disarms the ring, so Tab/arrows
+                // reach the shell instead of walking the panel.
+                self.term_focus = None;
                 let s = &mut self.sessions[self.active_session];
                 if s.terminals_plugin.selected.is_some() {
                     s.terminals_plugin.focus_terminal();
@@ -3488,6 +5412,9 @@ impl Frms {
                 self.receivers.password_input = s;
                 self.receivers.commit_edits();
             }
+            Message::ReceiverTogglePasswordVisibility => {
+                self.receivers.show_password = !self.receivers.show_password;
+            }
             Message::ReceiverPortEdited(s) => {
                 // Keep digits only; an empty field is allowed (falls back to 22).
                 if s.is_empty() || s.chars().all(|c| c.is_ascii_digit()) {
@@ -3563,6 +5490,9 @@ impl Frms {
             Message::ReceiverToggleConnectionForm => {
                 self.receivers.connection_collapsed = !self.receivers.connection_collapsed;
             }
+            Message::ReceiverToggleTree => {
+                self.receivers.tree_hidden = !self.receivers.tree_hidden;
+            }
             Message::ReceiverCopyPick => {
                 let Some(receiver) = self.receivers.selected_receiver else {
                     self.receivers.status = Some(Err("select a receiver first".into()));
@@ -3598,6 +5528,56 @@ impl Frms {
                         self.prefs.cloud_sql_credentials =
                             path.to_string_lossy().into_owned();
                         self.prefs.save();
+                        // The key carries the project — the one segment of the
+                        // connection name that's actually in the file. Fill the
+                        // Project box from it, but only when it's still empty so
+                        // a deliberate entry is never overwritten.
+                        if let Some(project) = cloud_sql::project_id_from_key(&path) {
+                            let p = &mut self.sessions[self.active_session].db_panel;
+                            if p.config.cloud_sql_project.trim().is_empty() {
+                                p.config.cloud_sql_project = project;
+                            }
+                        }
+                    }
+                    Some(PickerPurpose::SpecProjectDir) => {
+                        // Back to the spec dialog with the folder filled in and
+                        // project access switched on (they just chose a folder).
+                        if let Some(d) = &mut self.spec_dialog {
+                            d.project_dir    = path.to_string_lossy().into_owned();
+                            d.project_access = true;
+                        }
+                    }
+                    Some(PickerPurpose::AgentBaseDir) => {
+                        // Back to the Agents dialog with the folder filled in —
+                        // shown relative to the project root when it's inside
+                        // it (the field validates either way).
+                        if let Some(d) = &mut self.agents_dialog {
+                            let root = self.sessions.iter()
+                                .find(|s| s.id == d.session_id)
+                                .map(|s| s.working_dir.clone());
+                            d.base_dir = match root.map(|r| resolve_agent_base_dir(&r, &path.to_string_lossy())) {
+                                Some(Ok(None))      => String::new(),
+                                Some(Ok(Some(rel))) => rel.to_string_lossy().into_owned(),
+                                _                   => path.to_string_lossy().into_owned(),
+                            };
+                        }
+                    }
+                    Some(PickerPurpose::ToolBinary) => {
+                        // Back to the Add/Edit-tool form with the binary's full
+                        // path filled in — the CLI command field takes an absolute
+                        // path as happily as a bare PATH name.
+                        if let Some(d) = &mut self.tool_dialog {
+                            d.binary = path.to_string_lossy().into_owned();
+                        }
+                    }
+                    Some(PickerPurpose::ProjectDir(session_id)) => {
+                        // Re-root the project the picker was opened for. Resolved
+                        // by id (not tab index) so a reorder in between is safe.
+                        if let Some(idx) = self.sessions.iter()
+                            .position(|s| s.id == session_id)
+                        {
+                            self.set_project_root(idx, path);
+                        }
                     }
                     None => {}
                 }
@@ -3762,9 +5742,16 @@ impl Frms {
                     p.port_str    = p.config.port.to_string();
                 }
             }
-            Message::DbProviderChanged(provider) => {
+            Message::DbUseProxyToggled(on) => {
                 let p = &mut self.sessions[self.active_session].db_panel;
-                p.config.provider = provider;
+                p.config.use_proxy = on;
+            }
+            Message::DbToggleUseProxy => {
+                // Show the Database tab too, so the flip is visible (the proxy
+                // card appears/vanishes) rather than a silent state change.
+                let s = &mut self.sessions[self.active_session];
+                s.center_tab = crate::session::CenterTab::Database;
+                s.db_panel.config.use_proxy = !s.db_panel.config.use_proxy;
             }
             Message::DbFormToggleCollapsed => {
                 let p = &mut self.sessions[self.active_session].db_panel;
@@ -3822,6 +5809,16 @@ impl Frms {
                     p.config.port = 0;
                 }
                 p.port_str     = s;
+                p.focus_active = true;
+            }
+            Message::DbInstanceProjectEdited(s) => {
+                let p = &mut self.sessions[self.active_session].db_panel;
+                p.config.cloud_sql_project = s;
+                p.focus_active = true;
+            }
+            Message::DbInstanceRegionEdited(s) => {
+                let p = &mut self.sessions[self.active_session].db_panel;
+                p.config.cloud_sql_region = s;
                 p.focus_active = true;
             }
             Message::DbInstanceEdited(s) => {
@@ -3936,7 +5933,7 @@ impl Frms {
                     if p.cloud_sql()
                         && !proxy_up
                         && !p.proxy.is_starting()
-                        && !p.config.cloud_sql_instance.trim().is_empty()
+                        && !p.config.cloud_sql_connection_name().is_empty()
                     {
                         return Task::perform(async {}, |_| Message::DbProxyStart {
                             then_connect: true,
@@ -4452,6 +6449,7 @@ impl Frms {
                     .unwrap_or_default();
                 self.prefs_file_browser.navigate(self.prefs.new_session_start_dir());
                 self.showing_prefs = true;
+                self.prefs_focus = 0;
             }
             Message::PrefsCancelled => {
                 self.showing_prefs = false;
@@ -4568,6 +6566,20 @@ impl Frms {
                 // Applies immediately: the next agent to need attention while
                 // frms is in the background honours the new setting.
             }
+            // Move-highlight sliders: apply live so the user sees the next move
+            // flash with the new value, and save once on release (like the
+            // colour picker) rather than on every drag step.
+            Message::PrefsFlashBrightnessChanged(v) => {
+                self.prefs.flash_brightness = v.clamp(0.1, 1.0);
+            }
+            Message::PrefsFlashWidthChanged(v) => {
+                self.prefs.flash_width = v.clamp(0.0, 1.0);
+            }
+            Message::PrefsFlashSecondsChanged(v) => {
+                self.prefs.flash_seconds =
+                    v.clamp(crate::prefs::FLASH_SECONDS_MIN, crate::prefs::FLASH_SECONDS_MAX);
+            }
+            Message::PrefsFlashCommitted => self.prefs.save(),
             Message::PrefsBookStackUrlEdited(s) => {
                 self.prefs.bookstack_url = s;
                 self.prefs.save();
@@ -4611,8 +6623,18 @@ impl Frms {
                     self.theme_anim = None;
                 }
             }
+            Message::MoveFlashTick => {
+                if matches!(&self.move_flash, Some(f) if f.finished()) {
+                    self.move_flash = None;
+                }
+            }
             Message::HeaderToggleCollapse => {
                 self.header_collapsed = !self.header_collapsed;
+            }
+            Message::ProfileSectionToggled(section) => {
+                if !self.expanded_profile_sections.remove(&section) {
+                    self.expanded_profile_sections.insert(section);
+                }
             }
         }
         Task::none()
@@ -4649,7 +6671,7 @@ impl Frms {
         // the PATH, prompt for it on every launch until it's installed or the
         // user chooses to continue anyway for this session.
         if !self.claude_installed && !self.claude_notice_dismissed {
-            return ui::claude_missing::view(colors);
+            return ui::claude_missing::view(colors, self.claude_install.as_ref());
         }
 
         // Preferences dialog takes precedence — full-screen overlay.
@@ -4658,6 +6680,7 @@ impl Frms {
                 &self.prefs_dev_dir_input,
                 &self.prefs_file_browser,
                 colors,
+                self.prefs_focus,
             );
         }
 
@@ -4667,12 +6690,17 @@ impl Frms {
                 PickerPurpose::ReceiverCopy(id) => self.receivers.receiver_by_id(id)
                     .map(|r| r.name.as_str())
                     .unwrap_or("receiver"),
-                PickerPurpose::CloudSqlCredentials => "",
+                PickerPurpose::CloudSqlCredentials
+                | PickerPurpose::SpecProjectDir
+                | PickerPurpose::ToolBinary
+                | PickerPurpose::AgentBaseDir
+                | PickerPurpose::ProjectDir(_) => "",
             };
             return ui::file_picker::view(
                 &fp.browser,
                 fp.purpose.title(receiver_name),
                 fp.purpose.hint(),
+                fp.purpose.is_dir_pick(),
                 colors,
             );
         }
@@ -4685,6 +6713,7 @@ impl Frms {
                 &self.new_session_file_browser,
                 !self.sessions.is_empty(),
                 colors,
+                self.new_session_focus,
             );
         }
 
@@ -4698,6 +6727,7 @@ impl Frms {
             self.stats_refresh_interval,
             self.header_collapsed,
             colors,
+            self.header_focus,
         );
         let split_ids = self
             .split_view
@@ -4726,7 +6756,12 @@ impl Frms {
                         &self.renaming_session,
                         split_ids,
                         Some(slot),
+                        self.dragging_session,
+                        self.project_flash(),
                         colors,
+                        // No ring in the two-up split view (two bars would share
+                        // one index); the ring drives only the single bar below.
+                        None,
                     );
                     let inner = match self.sessions.iter().find(|s| s.id == *session_id) {
                         Some(session) => self.session_inner_view(session, colors),
@@ -4752,7 +6787,10 @@ impl Frms {
                     &self.renaming_session,
                     split_ids,
                     None,
+                    self.dragging_session,
+                    self.project_flash(),
                     colors,
+                    self.tab_focus,
                 );
                 let inner = self.session_inner_view(session, colors);
                 column![bar, inner].into()
@@ -4769,6 +6807,16 @@ impl Frms {
             })
             .into();
 
+        // The add/edit-custom-tool form floats above everything else (it can be
+        // opened from the Profile section or over the Agents dialog), so it's the
+        // first overlay checked.
+        if let Some(dialog) = &self.tool_dialog {
+            return iced::widget::stack![base, ui::tool_dialog::overlay(dialog, colors)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
         // Per-model usage breakdown, opened from a header bar.
         if let Some(card) = &self.usage_breakdown {
             return iced::widget::stack![base, ui::usage_dialog::overlay(card, colors)]
@@ -4777,31 +6825,78 @@ impl Frms {
                 .into();
         }
 
-        // The Agents dialog floats over the IDE, scoped to the session it was
-        // opened for (which stays put even if the active session changes).
+        // "Clean up agents": the running Build panes across every session, with
+        // the longest-idle first so the user can spot and close the stale ones.
+        if self.cleanup_open {
+            return iced::widget::stack![
+                base,
+                ui::cleanup_dialog::overlay(
+                    self.cleanup_rows(), self.cleanup_focus, &self.claude_procs, colors,
+                ),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+        }
+
+        // "New Note" type chooser — a small modal, Text note vs Spec.
+        if self.new_note_open {
+            return iced::widget::stack![
+                base,
+                ui::new_note_dialog::overlay(self.new_note_focus, colors),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+        }
+
+        // "New Spec": section checklist + optional AI drafting, over the IDE.
+        if let Some(dialog) = &self.spec_dialog {
+            return iced::widget::stack![
+                base,
+                ui::spec_dialog::overlay(dialog, crate::session::claude_on_path(), colors),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+        }
+
+        // The Agents dialog floats over the IDE. The New tab targets the session
+        // it was opened for; the Running tab now spans every project, so it gets
+        // all sessions plus that opening id to tag "(this project)".
         if let Some(dialog) = &self.agents_dialog {
-            if let Some(session) = self.sessions.iter().find(|s| s.id == dialog.session_id) {
-                return iced::widget::stack![
-                    base,
-                    ui::agents_dialog::overlay(
-                        dialog,
-                        &session.panes,
-                        self.prefs.default_tool,
-                        self.prefs.filter_tools_to_installed,
-                        colors,
-                    ),
-                ]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
-            }
+            return iced::widget::stack![
+                base,
+                ui::agents_dialog::overlay(
+                    dialog,
+                    &self.sessions,
+                    dialog.session_id,
+                    self.prefs.default_tool,
+                    self.prefs.filter_tools_to_installed,
+                    colors,
+                ),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
         }
 
         // Close-confirmation dialog floats above everything else.
         let Some(pending) = self.pending_close else {
             return base;
         };
-        let (title, detail) = match pending {
+        // Resolve an agent tab's display label from its id — its user name, or
+        // the positional fallback the tab bar shows.
+        let agent_label = |tid: TerminalId| {
+            self.sessions.iter()
+                .find_map(|s| {
+                    let pos = s.panes.iter().position(|p| p.id() == tid)?;
+                    Some(s.panes[pos].name().map(str::to_owned)
+                        .unwrap_or_else(|| format!("{} {}", s.panes[pos].kind().label(), pos + 1)))
+                })
+                .unwrap_or_else(|| "Agent".to_string())
+        };
+        let (title, detail, action) = match pending {
             PendingClose::Session(idx) => {
                 let name = self.sessions.get(idx)
                     .map(|s| s.name.clone())
@@ -4809,19 +6904,25 @@ impl Frms {
                 (
                     "Close session?".to_string(),
                     format!("“{name}” and all of its Claude terminals will be closed."),
+                    "Close",
                 )
             }
             PendingClose::Claude(tid) => {
-                let label = self.sessions.iter()
-                    .find_map(|s| {
-                        let pos = s.panes.iter().position(|p| p.id() == tid)?;
-                        Some(s.panes[pos].name().map(str::to_owned)
-                            .unwrap_or_else(|| format!("{} {}", s.panes[pos].kind().label(), pos + 1)))
-                    })
-                    .unwrap_or_else(|| "Agent".to_string());
                 (
                     "Close agent tab?".to_string(),
-                    format!("“{label}” will be closed."),
+                    format!("“{}” will be closed.", agent_label(tid)),
+                    "Close",
+                )
+            }
+            PendingClose::RestartAgent(tid) => {
+                (
+                    "Restart agent?".to_string(),
+                    format!(
+                        "“{}” will relaunch from scratch — the tab, name and model \
+                         are kept, but the current conversation is lost.",
+                        agent_label(tid),
+                    ),
+                    "Restart",
                 )
             }
         };
@@ -4830,7 +6931,7 @@ impl Frms {
             ui::confirm_dialog::overlay(
                 title,
                 detail,
-                "Close",
+                action,
                 Message::ClosePendingConfirmed,
                 Message::ClosePendingCancelled,
                 colors,
@@ -4850,8 +6951,21 @@ impl Frms {
         colors:  ThemeColors,
     ) -> Element<'a, Message> {
         let pane_border  = colors.border;
+        // A companion accent from the neighbouring palette, so the DB tool's
+        // two callouts can be genuinely different hues that still track the
+        // selected theme group.
+        let db_neighbor_accent =
+            ThemeColors::for_theme(self.prefs.palette.neighbor(), self.prefs.mode).primary;
         let panes        = &session.layout.panes;
         let file_browser = &session.file_browser;
+        // The file-browser pane's keyboard focus ring index, live only while the
+        // pane holds focus (otherwise nothing is highlighted).
+        let fb_focus     = self.fb_focus;
+        // The DB panel's keyboard ring index, live only for the active session's
+        // Database view (in split mode both slots can show it; only one rings).
+        let db_focus     = (session.id == self.sessions[self.active_session].id)
+            .then_some(self.db_focus)
+            .flatten();
         let editor       = &session.editor;
         let agent_panes  = &session.panes;
         let active_term  = session.active_terminal;
@@ -4886,10 +7000,16 @@ impl Frms {
                 prompt_src,
                 &self.renaming_claude,
                 self.agent_strip_overflow,
+                session.id,
+                session.dragging_pane,
+                self.agent_flash(),
                 cloud_sql_creds,
                 colors.current,
+                colors,
+                db_neighbor_accent,
                 self.prefs.terminal_font_scale,
                 self.prefs.show_line_numbers,
+                db_focus,
             );
             let editor_bordered = iced::widget::container(editor_el)
                 .width(Length::Fill)
@@ -4906,7 +7026,7 @@ impl Frms {
         } else {
             pane_grid::PaneGrid::new(panes, move |_pane, kind, _maximized| {
                 let content = match kind {
-                    PaneKind::FileBrowser => ui::file_browser::view(file_browser, accent_tint),
+                    PaneKind::FileBrowser => ui::file_browser::view(file_browser, accent_tint, fb_focus),
                     PaneKind::Editor  => {
                         ui::editor::view(
                             editor,
@@ -4918,10 +7038,16 @@ impl Frms {
                             prompt_src,
                             &self.renaming_claude,
                             self.agent_strip_overflow,
+                            session.id,
+                            session.dragging_pane,
+                            self.agent_flash(),
                             cloud_sql_creds,
                             colors.current,
+                            colors,
+                            db_neighbor_accent,
                             self.prefs.terminal_font_scale,
                             self.prefs.show_line_numbers,
+                            db_focus,
                         )
                     }
                     PaneKind::Browser => {
@@ -4962,6 +7088,19 @@ impl Frms {
                 &session.db_panel.tables,
                 self.prefs.telemetry,
                 self.color_draft.as_ref(),
+                &self.expanded_profile_sections,
+                // Only surface the ring while the toolbox holds keyboard focus,
+                // so a click elsewhere drops the highlight without clearing the
+                // remembered index.
+                if self.pane_focus_toolbox { self.profile_focus } else { None },
+                // Same gate for the Notes ring index.
+                if self.pane_focus_toolbox { self.notes_focus } else { None },
+                // Same gate for the Docs ring index.
+                if self.pane_focus_toolbox { self.docs_focus } else { None },
+                // Same gate for the Receivers ring index.
+                if self.pane_focus_toolbox { self.recv_focus } else { None },
+                // Same gate for the Terminals ring index.
+                if self.pane_focus_toolbox { self.term_focus } else { None },
             );
             // Expanded: the panel swallows the whole width and the main working
             // area is hidden — the mirror of hiding the panel for a full-width
@@ -5054,6 +7193,57 @@ impl Frms {
             iced::event::listen_with(splash_key_listener)
         } else if whats_new_showing {
             iced::event::listen_with(whats_new_key_listener)
+        } else if self.showing_prefs {
+            // Full-screen dialogs own the keyboard entirely (checked ahead of the
+            // toolbox/chrome rings, which render behind them). Prefs sits above
+            // the new-project dialog, matching the view's precedence.
+            iced::event::listen_with(prefs_dialog_key_listener)
+        } else if self.creating_session {
+            iced::event::listen_with(new_session_key_listener)
+        } else if self.tool_dialog.is_some() {
+            // The custom-tool form floats over both the Profile section and the
+            // Agents dialog, so it claims the keyboard ahead of either.
+            iced::event::listen_with(tool_dialog_key_listener)
+        } else if self.profile_ring_active() {
+            // The Profile keyboard ring owns Tab/arrows/Enter/Space/Esc while
+            // it's up; app chords still pass through so the user can Alt-jump
+            // out. Swapping the whole listener (rather than adding a parallel
+            // one) keeps a single message per key — no double handling.
+            iced::event::listen_with(profile_key_listener)
+        } else if self.notes_ring_active() {
+            iced::event::listen_with(notes_key_listener)
+        } else if self.docs_ring_active() {
+            iced::event::listen_with(docs_key_listener)
+        } else if self.recv_ring_active() {
+            iced::event::listen_with(recv_key_listener)
+        } else if self.term_ring_active() {
+            iced::event::listen_with(term_key_listener)
+        } else if self.fb_ring_active() {
+            iced::event::listen_with(fb_key_listener)
+        } else if self.file_picker.is_some() {
+            // The file/folder picker renders over everything (including the spec
+            // dialog that may have opened it), so its Esc handler comes first.
+            iced::event::listen_with(file_picker_key_listener)
+        } else if self.new_note_open {
+            // The New Note chooser owns a tiny key set while it's up: T/S pick
+            // the type, Esc dismisses. Dropping everything else keeps those
+            // keys from leaking to the terminal behind the modal.
+            iced::event::listen_with(new_note_key_listener)
+        } else if self.spec_dialog.is_some() {
+            // The New Spec dialog: Esc backs out, text fields keep typing.
+            iced::event::listen_with(spec_dialog_key_listener)
+        } else if self.cleanup_open {
+            iced::event::listen_with(cleanup_key_listener)
+        } else if self.agents_dialog.is_some() {
+            iced::event::listen_with(agents_dialog_key_listener)
+        } else if self.tab_ring_active() {
+            // The session tab bar's ring is app chrome, so it's last — any open
+            // modal or toolbox ring above claims the keyboard first.
+            iced::event::listen_with(tab_key_listener)
+        } else if self.header_ring_active() {
+            iced::event::listen_with(header_key_listener)
+        } else if self.db_ring_active() {
+            iced::event::listen_with(db_ring_key_listener)
         } else {
             iced::event::listen_with(main_key_listener)
         };
@@ -5088,11 +7278,39 @@ impl Frms {
             subs.push(iced::event::listen_with(plugin_split_drag_listener));
         }
 
+        // While a session or agent tab is being dragged to a new position,
+        // listen for the global mouse-up so the drop registers wherever the
+        // cursor is — `mouse_area::on_release` only fires over the drag handle
+        // itself (iced_widget 0.13 bails when the cursor has left the bounds).
+        let tab_drag_active = self.dragging_session.is_some()
+            || self.sessions.iter().any(|s| s.dragging_pane.is_some());
+        if tab_drag_active {
+            subs.push(iced::event::listen_with(tab_drag_release_listener));
+        }
+
         // Per-frame tick while a theme crossfade is in progress.
         if self.theme_anim.is_some() {
             subs.push(
                 iced::time::every(std::time::Duration::from_millis(16))
                     .map(|_| Message::ThemeAnimTick),
+            );
+        }
+
+        // Per-frame tick while a moved-tab highlight is fading out.
+        if self.move_flash.is_some() {
+            subs.push(
+                iced::time::every(std::time::Duration::from_millis(16))
+                    .map(|_| Message::MoveFlashTick),
+            );
+        }
+
+        // Gentle tick driving the "current section" pulse while a spec draft is
+        // streaming. ~11 Hz is smooth enough for a pulse and far cheaper than
+        // the 16 ms animation ticks above.
+        if self.spec_dialog.as_ref().is_some_and(|d| d.drafting) {
+            subs.push(
+                iced::time::every(std::time::Duration::from_millis(90))
+                    .map(|_| Message::SpecDraftPulse),
             );
         }
 
@@ -5196,6 +7414,26 @@ impl Frms {
     /// Called as replies stream in so the answer scrolls itself into view. A
     /// snap aimed at an off-screen scrollable is a harmless no-op — those panes
     /// are re-pinned by [`Self::reveal_chat_panes`] when they come back.
+    /// The cleanup dialog's rows — every running Build agent across all sessions,
+    /// longest-idle first (oldest breaks ties). Shared by the view and the
+    /// keyboard focus ring so both agree on order and index.
+    fn cleanup_rows(&self) -> Vec<ui::cleanup_dialog::CleanupRow> {
+        let mut rows: Vec<ui::cleanup_dialog::CleanupRow> = self.sessions.iter()
+            .flat_map(|s| s.panes.iter().enumerate().map(move |(i, p)| (s, i, p)))
+            .filter_map(|(s, i, p)| {
+                let t = p.as_terminal().filter(|_| p.can_stop())?;
+                let title = p.name().map(str::to_owned)
+                    .unwrap_or_else(|| format!("{} {}", p.kind().label(), i + 1));
+                let subtitle = format!("{} · {} · {}", s.name, p.tool().label(), p.model_label());
+                Some(ui::cleanup_dialog::CleanupRow {
+                    id: p.id(), title, subtitle, idle: t.idle(), age: t.age(),
+                })
+            })
+            .collect();
+        rows.sort_by(|a, b| b.idle.cmp(&a.idle).then(b.age.cmp(&a.age)));
+        rows
+    }
+
     fn pin_chat_tail(&mut self, tid: TerminalId) -> Task<Message> {
         let following = self
             .sessions
@@ -5250,12 +7488,74 @@ impl Frms {
     fn focus_pane(&mut self, idx: usize, tid: TerminalId) {
         self.active_session = idx;
         self.pane_focus_toolbox = false;
+        self.fb_focus = None;
+        self.tab_focus = None;
+        self.header_focus = None;
+        self.db_focus = None;
         let s = &mut self.sessions[idx];
         s.active_terminal          = tid;
         s.center_tab               = crate::session::CenterTab::Claude(tid);
         s.db_panel.focus_active    = false;
         s.terminals_plugin.focused = false;
         self.receivers.unfocus_ssh();
+    }
+
+    /// Arm the session tab bar's keyboard ring on session `idx`'s tab (its
+    /// select stop), handing the keyboard to the bar and clearing the other
+    /// focus owners so exactly one ring is live.
+    fn arm_tab_ring(&mut self, idx: usize) {
+        self.pane_focus_toolbox = false;
+        self.fb_focus = None;
+        self.docs_focus = None;
+        self.recv_focus = None;
+        self.term_focus = None;
+        self.notes_focus = None;
+        self.profile_focus = None;
+        self.header_focus = None;
+        self.db_focus = None;
+        let targets = crate::ui::session_bar::focus_targets(
+            &self.sessions, &self.renaming_session,
+        );
+        self.tab_focus = targets.iter()
+            .position(|t| *t == crate::ui::session_bar::TabFocus::Select(idx))
+            .or(Some(0));
+    }
+
+    /// Arm the header's keyboard ring on its first stop, handing it the keyboard
+    /// and clearing the other focus owners so exactly one ring is live.
+    fn arm_header_ring(&mut self) {
+        self.pane_focus_toolbox = false;
+        self.fb_focus = None;
+        self.docs_focus = None;
+        self.recv_focus = None;
+        self.term_focus = None;
+        self.notes_focus = None;
+        self.profile_focus = None;
+        self.tab_focus = None;
+        self.db_focus = None;
+        self.header_focus = Some(0);
+    }
+
+    /// Arm the DB panel's keyboard ring on its first stop: show the Database tab,
+    /// keep `focus_active` on so Esc returns to the panel's native Tab, and clear
+    /// the other focus owners so exactly one ring is live.
+    fn arm_db_ring(&mut self) {
+        let idx = self.active_session;
+        {
+            let s = &mut self.sessions[idx];
+            s.center_tab = crate::session::CenterTab::Database;
+            s.db_panel.focus_active = true;
+        }
+        self.pane_focus_toolbox = false;
+        self.fb_focus = None;
+        self.docs_focus = None;
+        self.recv_focus = None;
+        self.term_focus = None;
+        self.notes_focus = None;
+        self.profile_focus = None;
+        self.tab_focus = None;
+        self.header_focus = None;
+        self.db_focus = Some(0);
     }
 
     /// Ctrl+Tab: cycle focus across the active session's agent panes, with the
@@ -5266,23 +7566,67 @@ impl Frms {
         if ids.is_empty() {
             return;
         }
-        let n = ids.len();
-        let total = n + 1; // agent panes + the toolbox
-        let cur = if self.pane_focus_toolbox {
-            n
+        // Stops, top-to-bottom / left-to-right: the header, the session tab bar
+        // (outside the split view), the file browser (when a Terminal session
+        // shows it), the agent panes, then the toolbox.
+        #[derive(Clone, Copy)]
+        enum Stop { Header, SessionBar, FileBrowser, Pane(usize), DbPanel, Toolbox }
+        let bar = self.split_view.is_none();
+        let fb = matches!(self.sessions[idx].kind, crate::session::SessionKind::Terminal)
+            && !self.sessions[idx].file_browser_collapsed;
+        // The DB panel is a center stop only while its Database tab is showing.
+        let db = self.sessions[idx].center_tab == crate::session::CenterTab::Database;
+        let mut stops: Vec<Stop> = vec![Stop::Header];
+        if bar { stops.push(Stop::SessionBar); }
+        if fb { stops.push(Stop::FileBrowser); }
+        stops.extend((0..ids.len()).map(Stop::Pane));
+        if db { stops.push(Stop::DbPanel); }
+        stops.push(Stop::Toolbox);
+
+        // Where we are now among the stops.
+        let find = |pred: fn(&Stop) -> bool| stops.iter().position(pred).unwrap_or(0);
+        let cur = if self.header_focus.is_some() {
+            find(|s| matches!(s, Stop::Header))
+        } else if self.tab_focus.is_some() && bar {
+            find(|s| matches!(s, Stop::SessionBar))
+        } else if self.db_focus.is_some() && db {
+            find(|s| matches!(s, Stop::DbPanel))
+        } else if self.pane_focus_toolbox {
+            stops.len() - 1
+        } else if self.fb_focus.is_some() && fb {
+            find(|s| matches!(s, Stop::FileBrowser))
         } else {
-            ids.iter()
+            let pane_pos = ids.iter()
                 .position(|&t| t == self.sessions[idx].active_terminal)
-                .unwrap_or(0)
+                .unwrap_or(0);
+            stops.iter().position(|s| matches!(s, Stop::Pane(p) if *p == pane_pos)).unwrap_or(0)
         };
-        let next = if forward { (cur + 1) % total } else { (cur + total - 1) % total };
-        if next == n {
-            // Land on the toolbox: open it and mark it the current stop.
-            self.pane_focus_toolbox = true;
-            self.sessions[idx].plugin_panel.visible = true;
-            self.save_persisted();
-        } else {
-            self.focus_pane(idx, ids[next]);
+        let next = if forward { (cur + 1) % stops.len() } else { (cur + stops.len() - 1) % stops.len() };
+        match stops[next] {
+            Stop::Header => self.arm_header_ring(),
+            Stop::SessionBar => {
+                // Arm the tab-bar ring on the active session's tab.
+                self.arm_tab_ring(self.active_session);
+            }
+            Stop::DbPanel => self.arm_db_ring(),
+            Stop::Toolbox => {
+                self.pane_focus_toolbox = true;
+                self.fb_focus = None;
+                self.tab_focus = None;
+                self.header_focus = None;
+                self.db_focus = None;
+                self.sessions[idx].plugin_panel.visible = true;
+                self.save_persisted();
+            }
+            Stop::FileBrowser => {
+                // Arm the file-browser ring; leave the active agent pane as-is.
+                self.pane_focus_toolbox = false;
+                self.fb_focus = Some(0);
+                self.tab_focus = None;
+                self.header_focus = None;
+                self.db_focus = None;
+            }
+            Stop::Pane(p) => self.focus_pane(idx, ids[p]),
         }
     }
 
@@ -5372,6 +7716,45 @@ impl Frms {
         }
     }
 
+    /// A fresh flash for `target`, with its duration pinned to the current
+    /// `flash_seconds` pref so a later pref change won't disturb it mid-run.
+    fn new_flash(&self, target: FlashTarget) -> MoveFlash {
+        MoveFlash {
+            target,
+            started:  Instant::now(),
+            duration: Duration::from_secs_f32(self.prefs.flash_seconds),
+        }
+    }
+
+    /// The flash style to apply right now, folding the live pulse together with
+    /// the user's brightness / flair / colour prefs.
+    fn flash_style(&self, f: &MoveFlash) -> ui::buttons::FlashStyle {
+        ui::buttons::FlashStyle {
+            intensity: f.intensity() * self.prefs.flash_brightness,
+            width:     self.prefs.flash_width,
+            color:     self.prefs.picked_color(crate::prefs::PickedColor::Flash),
+        }
+    }
+
+    /// `(session id, style)` of a project tab whose move-highlight is still
+    /// fading, for `ui::session_bar`. `None` when nothing is flashing or the
+    /// flash is on an agent tab.
+    fn project_flash(&self) -> Option<(usize, ui::buttons::FlashStyle)> {
+        self.move_flash.as_ref().and_then(|f| match f.target {
+            FlashTarget::Project(id) => Some((id, self.flash_style(f))),
+            FlashTarget::Agent(_)    => None,
+        })
+    }
+
+    /// `(pane id, style)` of an agent tab whose move-highlight is still fading,
+    /// for `ui::editor`. `None` otherwise.
+    fn agent_flash(&self) -> Option<(TerminalId, ui::buttons::FlashStyle)> {
+        self.move_flash.as_ref().and_then(|f| match f.target {
+            FlashTarget::Agent(tid) => Some((tid, self.flash_style(f))),
+            FlashTarget::Project(_) => None,
+        })
+    }
+
     fn start_theme_anim(&mut self, from: ThemeColors) {
         self.theme_anim = Some(ThemeAnim {
             from,
@@ -5384,7 +7767,197 @@ impl Frms {
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
+/// Cycle `cur` to the next/previous value in `all`, wrapping — the Profile
+/// ring's keyboard operation of a pick_list (there's no way to open iced's
+/// dropdown from outside, so Left/Right/Enter step the value in place).
+fn cycle<T: Clone + PartialEq>(all: &[T], cur: &T, forward: bool) -> T {
+    let n = all.len();
+    if n == 0 {
+        return cur.clone();
+    }
+    let i = all.iter().position(|x| x == cur).unwrap_or(0);
+    let j = if forward { (i + 1) % n } else { (i + n - 1) % n };
+    all[j].clone()
+}
+
 impl Frms {
+    /// Whether the Profile keyboard ring currently owns the keyboard: the
+    /// toolbox holds focus, shows the Profile in a single (unsplit) slot, a
+    /// ring-section is open, and a focus index is set. Drives the listener swap.
+    fn profile_ring_active(&self) -> bool {
+        let panel = &self.sessions[self.active_session].plugin_panel;
+        self.pane_focus_toolbox
+            && panel.visible
+            && !panel.split
+            && panel.active_tab == PluginTab::Profile
+            && self.profile_focus.is_some()
+            && crate::ui::plugin_panel::ring_section(
+                &self.expanded_profile_sections, &self.prefs,
+            ).is_some()
+    }
+
+    /// Whether the Notes keyboard ring owns input: the toolbox holds focus, shows
+    /// Notes in a single (unsplit) slot, and a focus index is armed.
+    fn notes_ring_active(&self) -> bool {
+        let panel = &self.sessions[self.active_session].plugin_panel;
+        self.pane_focus_toolbox
+            && panel.visible
+            && !panel.split
+            && panel.active_tab == PluginTab::Notes
+            && self.notes_focus.is_some()
+    }
+
+    /// Whether the Docs keyboard ring owns input: the toolbox holds focus, shows
+    /// Docs in a single (unsplit) slot, and a focus index is armed.
+    fn docs_ring_active(&self) -> bool {
+        let panel = &self.sessions[self.active_session].plugin_panel;
+        self.pane_focus_toolbox
+            && panel.visible
+            && !panel.split
+            && panel.active_tab == PluginTab::Docs
+            && self.docs_focus.is_some()
+    }
+
+    /// Whether the Receivers keyboard ring owns input: the toolbox holds focus,
+    /// shows Receivers in a single (unsplit) slot, and a focus index is armed.
+    /// A click on an embedded SSH terminal clears `recv_focus`, so a live pane
+    /// can still take the keyboard.
+    fn recv_ring_active(&self) -> bool {
+        let panel = &self.sessions[self.active_session].plugin_panel;
+        self.pane_focus_toolbox
+            && panel.visible
+            && !panel.split
+            && panel.active_tab == PluginTab::Receivers
+            && self.recv_focus.is_some()
+    }
+
+    /// Whether the session tab bar's keyboard ring owns input: a tab-focus index
+    /// is armed and the two-up split isn't showing (the ring drives the single
+    /// bar only). Lives last in the listener chain, so any modal or toolbox ring
+    /// takes precedence.
+    fn tab_ring_active(&self) -> bool {
+        self.tab_focus.is_some() && self.split_view.is_none()
+    }
+
+    /// Whether the header's keyboard ring owns input. Like the tab bar it's app
+    /// chrome, so it sits last in the listener chain (modals/toolbox rings win).
+    fn header_ring_active(&self) -> bool {
+        self.header_focus.is_some()
+    }
+
+    /// Whether the DB panel's keyboard ring owns input: a focus index is armed
+    /// and the active session is actually showing its Database tab. Sits last in
+    /// the chain (after chrome), so modals/toolbox/chrome rings win. Esc hands
+    /// the keyboard back to the panel's native focus_next Tab.
+    fn db_ring_active(&self) -> bool {
+        self.db_focus.is_some()
+            && self.sessions[self.active_session].center_tab
+                == crate::session::CenterTab::Database
+    }
+
+    /// Whether the Terminals keyboard ring owns input: the toolbox holds focus,
+    /// shows Terminals in a single (unsplit) slot, and a focus index is armed.
+    /// Focusing the embedded terminal clears `term_focus`, so the shell can take
+    /// the keyboard.
+    fn term_ring_active(&self) -> bool {
+        let panel = &self.sessions[self.active_session].plugin_panel;
+        self.pane_focus_toolbox
+            && panel.visible
+            && !panel.split
+            && panel.active_tab == PluginTab::Terminals
+            && self.term_focus.is_some()
+    }
+
+    /// Whether the file-browser keyboard ring owns input: the active session is a
+    /// Terminal session whose file-browser pane is shown (not collapsed) and a
+    /// focus index is armed (set by cycling focus onto the pane).
+    fn fb_ring_active(&self) -> bool {
+        let session = &self.sessions[self.active_session];
+        self.fb_focus.is_some()
+            && matches!(session.kind, crate::session::SessionKind::Terminal)
+            && !session.file_browser_collapsed
+    }
+
+    /// The control the Profile focus ring is on, if it's live — the open
+    /// ring-section's control at `profile_focus`. Shared by the activate/adjust
+    /// handlers so they operate exactly the control the view is highlighting.
+    fn focused_profile_control(&self) -> Option<crate::ui::plugin_panel::ProfileControl> {
+        let sec = crate::ui::plugin_panel::ring_section(
+            &self.expanded_profile_sections, &self.prefs,
+        )?;
+        let idx = self.profile_focus?;
+        crate::ui::plugin_panel::section_controls(sec, &self.prefs).get(idx).copied()
+    }
+
+    /// Enter/Space on a ring control: toggle a checkbox, press a button, or
+    /// cycle a pick_list forward. Resolves to the same message the mouse sends.
+    fn profile_activate(&self, ctrl: crate::ui::plugin_panel::ProfileControl) -> Task<Message> {
+        use crate::ui::plugin_panel::ProfileControl as C;
+        let p = &self.prefs;
+        let msg = match ctrl {
+            // Pick lists have no dropdown we can open from here — cycle forward.
+            C::Theme | C::Mode | C::FontSize | C::TermFont | C::DefaultTool | C::ChatAccess =>
+                return self.profile_adjust(ctrl, true),
+            // Sliders move on the arrows; Enter is a no-op on them.
+            C::FlashBrightness | C::FlashWidth | C::FlashSeconds => return Task::none(),
+            C::ImmutableSystem => Message::PrefsImmutableSystemToggled(!p.immutable_system),
+            C::LsFlag(flag)    => Message::PrefsLsFlagToggled(flag, !p.ls_flag(flag)),
+            C::FilterInstalled => Message::PrefsFilterToolsToggled(!p.filter_tools_to_installed),
+            C::Notifications   => Message::PrefsNotificationsToggled(!p.notifications),
+            C::Telemetry       => Message::PrefsTelemetryToggled(!p.telemetry),
+            C::Install(tool)   => Message::InstallTool(tool),
+            C::AddTool         => Message::ToolDialogOpened(None),
+            C::EditTool(tool)  => Message::ToolDialogOpened(Some(tool.as_str().to_string())),
+            C::RemoveTool(tool) => Message::ToolRemoved(tool.as_str().to_string()),
+        };
+        Task::done(msg)
+    }
+
+    /// Left/Right on a ring control: cycle a pick_list's value or nudge a slider
+    /// by one step (then commit, as releasing the drag would). Checkboxes and
+    /// buttons fall back to a plain activate so the arrows toggle them too.
+    fn profile_adjust(
+        &self,
+        ctrl:    crate::ui::plugin_panel::ProfileControl,
+        forward: bool,
+    ) -> Task<Message> {
+        use crate::ui::plugin_panel::ProfileControl as C;
+        use crate::theme::{FontScale, Mode, Palette, TerminalFontScale};
+        let p = &self.prefs;
+        let step = |v: f32, s: f32, lo: f32, hi: f32|
+            (v + if forward { s } else { -s }).clamp(lo, hi);
+        let msg = match ctrl {
+            C::Theme    => Message::PrefsPaletteChanged(cycle(Palette::ALL, &p.palette, forward)),
+            C::Mode     => Message::PrefsModeChanged(cycle(Mode::ALL, &p.mode, forward)),
+            C::FontSize => Message::PrefsFontScaleChanged(cycle(FontScale::ALL, &p.font_scale, forward)),
+            C::TermFont => Message::PrefsTerminalFontScaleChanged(
+                cycle(TerminalFontScale::ALL, &p.terminal_font_scale, forward)),
+            C::DefaultTool => Message::PrefsDefaultToolChanged(
+                cycle(&crate::agent::AiTool::all(), &p.default_tool, forward)),
+            C::ChatAccess  => Message::PrefsChatAccessChanged(
+                cycle(crate::chat_api::ChatAccess::ALL, &p.chat_access, forward)),
+            // chain (not batch): the value must be set before the save, or the
+            // commit persists the pre-nudge value.
+            C::FlashBrightness => return Task::done(
+                Message::PrefsFlashBrightnessChanged(step(p.flash_brightness, 0.01, 0.1, 1.0)),
+            ).chain(Task::done(Message::PrefsFlashCommitted)),
+            C::FlashWidth => return Task::done(
+                Message::PrefsFlashWidthChanged(step(p.flash_width, 0.01, 0.0, 1.0)),
+            ).chain(Task::done(Message::PrefsFlashCommitted)),
+            C::FlashSeconds => return Task::done(
+                Message::PrefsFlashSecondsChanged(step(
+                    p.flash_seconds, 0.1,
+                    crate::prefs::FLASH_SECONDS_MIN, crate::prefs::FLASH_SECONDS_MAX,
+                )),
+            ).chain(Task::done(Message::PrefsFlashCommitted)),
+            C::ImmutableSystem | C::LsFlag(_) | C::FilterInstalled
+            | C::Notifications | C::Telemetry | C::Install(_)
+            | C::AddTool | C::EditTool(_) | C::RemoveTool(_) =>
+                return self.profile_activate(ctrl),
+        };
+        Task::done(msg)
+    }
+
     fn push_session(
         &mut self,
         kind:        SessionKind,
@@ -5617,6 +8190,31 @@ impl Frms {
                     }
                 }
             }
+            Some(PendingClose::RestartAgent(tid)) => {
+                // Kill the (possibly suspended) CLI and relaunch a fresh one in
+                // the same tab. `respawn_agent` takes a new terminal id so the
+                // dead PTY's reader subscription is replaced rather than
+                // stranded, and preserves the pane's name/model/effort/base_dir.
+                let Some(idx) = self.sessions.iter()
+                    .position(|s| s.panes.iter().any(|p| p.id() == tid))
+                else {
+                    return;
+                };
+                let Some((tool, model)) = self.sessions[idx].panes.iter()
+                    .find(|p| p.id() == tid)
+                    .map(|p| (p.tool(), p.model_choice()))
+                else {
+                    return;
+                };
+                let new_id = self.next_terminal_id;
+                self.next_terminal_id += 1;
+                if self.sessions[idx].respawn_agent(tid, new_id, tool, model) {
+                    self.save_persisted();
+                } else {
+                    // The pane wasn't a live terminal after all — hand the id back.
+                    self.next_terminal_id -= 1;
+                }
+            }
             None => {}
         }
     }
@@ -5627,6 +8225,29 @@ impl Frms {
         self.sessions.get(self.active_session)
             .and_then(|s| s.working_dir.to_str())
             .map(String::from)
+    }
+
+    /// Re-root the session at `session_idx` to `dir` — the folder its shell and
+    /// future agents start in, and the project its notes/docs scope to. Existing
+    /// running agents keep their own working directory (a live process can't be
+    /// moved); their relative base dirs re-resolve against the new root only when
+    /// they next (re)spawn. No-op if the index is stale or the path isn't a
+    /// directory, so a typed-but-not-browsed path can't strand the project.
+    fn set_project_root(&mut self, session_idx: usize, dir: PathBuf) {
+        if !dir.is_dir() {
+            return;
+        }
+        let Some(s) = self.sessions.get_mut(session_idx) else {
+            return;
+        };
+        if s.working_dir == dir {
+            return;
+        }
+        s.working_dir = dir.clone();
+        // Re-root the file browser and refresh the docs index for the new root.
+        s.file_browser.navigate(dir.clone());
+        s.docs.rescan(&dir);
+        self.save_persisted();
     }
 
     /// Re-index the active session's `_specs` / `_docs` folders. Runs whenever
@@ -5862,6 +8483,134 @@ fn whats_new_key_listener(
     None
 }
 
+/// `listen_with` listener active only while the New Note chooser is up. T picks
+/// a text note, S a spec, Esc dismisses; every other key is swallowed so it
+/// can't reach the terminal behind the modal.
+fn new_note_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    // Ring keys (Tab/Enter/Space/Esc) first, then the T/S letter shortcuts.
+    if let Some(k) = crate::ui::focus::ring_key(&event, status) {
+        return Some(match k {
+            crate::ui::focus::RingKey::Move { shift } => Message::NotesNewFocusMove { shift },
+            crate::ui::focus::RingKey::Activate       => Message::NotesNewFocusActivate,
+            crate::ui::focus::RingKey::Close          => Message::NotesNewChooserClosed,
+        });
+    }
+    if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Character(s), ..
+    }) = &event {
+        return match s.to_ascii_lowercase().as_str() {
+            "t" => Some(Message::NotesNew),
+            "s" => Some(Message::SpecDialogOpened),
+            _   => None,
+        };
+    }
+    None
+}
+
+/// `listen_with` listener active while the New Spec dialog is up. Drives the
+/// keyboard focus ring: Tab/Shift+Tab move it, Enter/Space activate the focused
+/// control, Esc backs out. Enter/Space are only treated as "activate" when the
+/// event wasn't captured by a focused text field — so typing (and a field's own
+/// Enter-to-submit) still works untouched, and nothing leaks to the terminal
+/// behind the modal.
+fn spec_dialog_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match crate::ui::focus::ring_key(&event, status)? {
+        crate::ui::focus::RingKey::Move { shift } => Some(Message::SpecFocusMove { shift }),
+        crate::ui::focus::RingKey::Activate       => Some(Message::SpecFocusActivate),
+        crate::ui::focus::RingKey::Close          => Some(Message::SpecDialogClosed),
+    }
+}
+
+/// `listen_with` listener active while the new-project dialog is up.
+fn new_session_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match crate::ui::focus::ring_key(&event, status)? {
+        crate::ui::focus::RingKey::Move { shift } => Some(Message::NsFocusMove { shift }),
+        crate::ui::focus::RingKey::Activate       => Some(Message::NsFocusActivate),
+        crate::ui::focus::RingKey::Close          => Some(Message::NsFocusClose),
+    }
+}
+
+/// `listen_with` listener active while the Preferences dialog is up.
+fn prefs_dialog_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match crate::ui::focus::ring_key(&event, status)? {
+        crate::ui::focus::RingKey::Move { shift } => Some(Message::PrefsFocusMove { shift }),
+        crate::ui::focus::RingKey::Activate       => Some(Message::PrefsFocusActivate),
+        crate::ui::focus::RingKey::Close          => Some(Message::PrefsCancelled),
+    }
+}
+
+/// `listen_with` listener active while the Agents dialog is up.
+fn agents_dialog_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match crate::ui::focus::ring_key(&event, status)? {
+        crate::ui::focus::RingKey::Move { shift } => Some(Message::AgentsFocusMove { shift }),
+        crate::ui::focus::RingKey::Activate       => Some(Message::AgentsFocusActivate),
+        crate::ui::focus::RingKey::Close          => Some(Message::AgentsDialogClosed),
+    }
+}
+
+/// `listen_with` listener active while the add/edit-custom-tool form is up.
+fn tool_dialog_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match crate::ui::focus::ring_key(&event, status)? {
+        crate::ui::focus::RingKey::Move { shift } => Some(Message::ToolFocusMove { shift }),
+        crate::ui::focus::RingKey::Activate       => Some(Message::ToolFocusActivate),
+        crate::ui::focus::RingKey::Close          => Some(Message::ToolDialogClosed),
+    }
+}
+
+/// `listen_with` listener active while the Clean up agents dialog is up.
+fn cleanup_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match crate::ui::focus::ring_key(&event, status)? {
+        crate::ui::focus::RingKey::Move { shift } => Some(Message::CleanupFocusMove { shift }),
+        crate::ui::focus::RingKey::Activate       => Some(Message::CleanupFocusActivate),
+        crate::ui::focus::RingKey::Close          => Some(Message::CleanupDialogClosed),
+    }
+}
+
+/// `listen_with` listener active while the file/folder picker is up. Esc cancels
+/// it (backing out to whatever opened it); other keys are swallowed so they
+/// don't reach the terminal behind the modal.
+fn file_picker_key_listener(
+    event:   iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        ..
+    }) = event {
+        return Some(Message::FilePickerCancel);
+    }
+    None
+}
+
 /// `listen_with` listener active only while a plugin-panel resize drag is in
 /// progress. Forwards cursor motion and mouse-release events to the update
 /// loop so width tracking continues outside the drag handle.
@@ -5894,6 +8643,22 @@ fn window_close_listener(
         iced::Event::Window(iced::window::Event::Resized(_))     => Some(Message::WindowResized),
         iced::Event::Window(iced::window::Event::Focused)   => Some(Message::WindowFocusChanged(true)),
         iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::WindowFocusChanged(false)),
+        _ => None,
+    }
+}
+
+/// `listen_with` listener active only while a session or agent tab is being
+/// dragged to reorder it. A tab drag reorders live on each hover (`*DragOver`),
+/// so this only needs the mouse-up to finalize the drop — anywhere on screen,
+/// since the cursor is rarely still over the little drag handle at release.
+fn tab_drag_release_listener(
+    event:   iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(_)) =>
+            Some(Message::TabDragReleased),
         _ => None,
     }
 }
@@ -5958,6 +8723,385 @@ fn main_key_listener(
     handle_key(key, modifiers, text.map(|t| t.to_string()), physical_key)
 }
 
+/// `listen_with` listener active only while the Profile keyboard ring is up
+/// (see [`Frms::profile_ring_active`]). The ring owns the unmodified navigation
+/// keys — Tab/Shift+Tab and ↑/↓ move focus, ←/→ adjust, Enter/Space activate,
+/// Esc drops the ring — so none of them reach a terminal while settings have
+/// focus. App chords still win (resolved first), so Alt+P/N/… and the Ctrl+Shift
+/// chords keep working as the way out. Every other key is swallowed: a Profile
+/// ring section has no text field to type into (BookStack uses native focus and
+/// never turns the ring on), so there's nothing a stray key should do.
+fn profile_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    // Peek at the key for the app-chord passthrough and the Profile-only arrow
+    // keys, which the shared ring parser doesn't cover.
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        ref key, modifiers, ref physical_key, ..
+    }) = event else {
+        return None;
+    };
+    // Global chords outrank the ring, so the user can always jump away.
+    if let Some(message) = app_chord(key, modifiers, physical_key) {
+        return Some(message);
+    }
+    // Tab / Enter / Space / Esc go through the shared focus-ring parser, so the
+    // Profile ring reads those keys exactly like every other surface.
+    if let Some(k) = crate::ui::focus::ring_key(&event, status) {
+        return Some(match k {
+            crate::ui::focus::RingKey::Move { shift } =>
+                Message::ProfileFocusMove { forward: !shift },
+            crate::ui::focus::RingKey::Activate => Message::ProfileFocusActivate,
+            crate::ui::focus::RingKey::Close    => Message::ProfileFocusClear,
+        });
+    }
+    // The ring's richer extras, unique to the Profile tab: arrows also move the
+    // ring (↓/↑) and adjust the focused slider / picker (→/←).
+    use keyboard::key::Named;
+    match key {
+        keyboard::Key::Named(Named::ArrowDown) =>
+            Some(Message::ProfileFocusMove { forward: true }),
+        keyboard::Key::Named(Named::ArrowUp) =>
+            Some(Message::ProfileFocusMove { forward: false }),
+        keyboard::Key::Named(Named::ArrowRight) =>
+            Some(Message::ProfileFocusAdjust { forward: true }),
+        keyboard::Key::Named(Named::ArrowLeft) =>
+            Some(Message::ProfileFocusAdjust { forward: false }),
+        _ => None,
+    }
+}
+
+/// `listen_with` listener active while the Notes focus ring is armed. app_chords
+/// pass through (so Alt-jumps and Ctrl+Shift+* still work); then the shared ring
+/// parser drives Tab/Enter/Space/Esc, with ↓/↑ also moving the ring. A key the
+/// focused text field or body editor captured (Tab→indent, arrows→cursor,
+/// Enter→submit) is left to it — the ring only acts on keys nothing else claimed.
+fn notes_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        ref key, modifiers, ref physical_key, ..
+    }) = event else {
+        return None;
+    };
+    if let Some(message) = app_chord(key, modifiers, physical_key) {
+        return Some(message);
+    }
+    if let Some(k) = crate::ui::focus::ring_key(&event, status) {
+        // The body editor captures Tab to indent — don't also move the ring then.
+        // (Enter/Space already only reach here as Activate when uncaptured; Esc
+        // always backs out.)
+        if matches!(k, crate::ui::focus::RingKey::Move { .. })
+            && status == iced::event::Status::Captured
+        {
+            return None;
+        }
+        return Some(match k {
+            crate::ui::focus::RingKey::Move { shift } => Message::NotesFocusMove { forward: !shift },
+            crate::ui::focus::RingKey::Activate       => Message::NotesFocusActivate,
+            crate::ui::focus::RingKey::Close          => Message::NotesFocusClear,
+        });
+    }
+    // Arrows also walk the ring, but only when nothing captured them (so arrows
+    // still move the caret in a focused field or the body editor).
+    if status != iced::event::Status::Captured {
+        use keyboard::key::Named;
+        return match key {
+            keyboard::Key::Named(Named::ArrowDown) => Some(Message::NotesFocusMove { forward: true }),
+            keyboard::Key::Named(Named::ArrowUp)   => Some(Message::NotesFocusMove { forward: false }),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Key handling while the Docs tab holds the keyboard focus ring: app chords
+/// pass through, then Tab/Shift+Tab (and ↓/↑) walk the ring, Enter/Space
+/// activate the focused control (only when no field captured them, so the search
+/// field keeps typing), and Esc disarms the ring.
+fn docs_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        ref key, modifiers, ref physical_key, ..
+    }) = event else {
+        return None;
+    };
+    if let Some(message) = app_chord(key, modifiers, physical_key) {
+        return Some(message);
+    }
+    if let Some(k) = crate::ui::focus::ring_key(&event, status) {
+        if matches!(k, crate::ui::focus::RingKey::Move { .. })
+            && status == iced::event::Status::Captured
+        {
+            return None;
+        }
+        return Some(match k {
+            crate::ui::focus::RingKey::Move { shift } => Message::DocsFocusMove { forward: !shift },
+            crate::ui::focus::RingKey::Activate       => Message::DocsFocusActivate,
+            crate::ui::focus::RingKey::Close          => Message::DocsFocusClear,
+        });
+    }
+    if status != iced::event::Status::Captured {
+        use keyboard::key::Named;
+        return match key {
+            keyboard::Key::Named(Named::ArrowDown) => Some(Message::DocsFocusMove { forward: true }),
+            keyboard::Key::Named(Named::ArrowUp)   => Some(Message::DocsFocusMove { forward: false }),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Key handling while the DB panel holds the keyboard focus ring: app chords
+/// pass through (so Ctrl+Tab cycles on), then Tab/Shift+Tab (and ↓/↑) walk the
+/// ring, Enter/Space activate the focused control (only when no field captured
+/// them, so the filter-value / limit / password inputs keep typing), and Esc
+/// disarms — handing the keyboard back to the panel's native focus_next Tab that
+/// walks the combo_boxes and SQL editor.
+fn db_ring_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        ref key, modifiers, ref physical_key, ..
+    }) = event else {
+        return None;
+    };
+    if let Some(message) = app_chord(key, modifiers, physical_key) {
+        return Some(message);
+    }
+    if let Some(k) = crate::ui::focus::ring_key(&event, status) {
+        if matches!(k, crate::ui::focus::RingKey::Move { .. })
+            && status == iced::event::Status::Captured
+        {
+            return None;
+        }
+        return Some(match k {
+            crate::ui::focus::RingKey::Move { shift } => Message::DbFocusMove { forward: !shift },
+            crate::ui::focus::RingKey::Activate       => Message::DbFocusActivate,
+            crate::ui::focus::RingKey::Close          => Message::DbFocusClear,
+        });
+    }
+    if status != iced::event::Status::Captured {
+        use keyboard::key::Named;
+        return match key {
+            keyboard::Key::Named(Named::ArrowDown) => Some(Message::DbFocusMove { forward: true }),
+            keyboard::Key::Named(Named::ArrowUp)   => Some(Message::DbFocusMove { forward: false }),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Key handling while the header holds the keyboard focus ring: app chords pass
+/// through (so Ctrl+Tab cycles on), then Tab/Shift+Tab (and the arrows) walk the
+/// ring, Enter/Space activate the focused control, and Esc disarms the ring. The
+/// header has no text fields, so there's no caret to protect.
+fn header_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        ref key, modifiers, ref physical_key, ..
+    }) = event else {
+        return None;
+    };
+    if let Some(message) = app_chord(key, modifiers, physical_key) {
+        return Some(message);
+    }
+    if let Some(k) = crate::ui::focus::ring_key(&event, status) {
+        return Some(match k {
+            crate::ui::focus::RingKey::Move { shift } => Message::HeaderFocusMove { forward: !shift },
+            crate::ui::focus::RingKey::Activate       => Message::HeaderFocusActivate,
+            crate::ui::focus::RingKey::Close          => Message::HeaderFocusClear,
+        });
+    }
+    use keyboard::key::Named;
+    match key {
+        keyboard::Key::Named(Named::ArrowRight) | keyboard::Key::Named(Named::ArrowDown) =>
+            Some(Message::HeaderFocusMove { forward: true }),
+        keyboard::Key::Named(Named::ArrowLeft) | keyboard::Key::Named(Named::ArrowUp) =>
+            Some(Message::HeaderFocusMove { forward: false }),
+        _ => None,
+    }
+}
+
+/// Key handling while the session tab bar holds the keyboard focus ring: app
+/// chords pass through (so Ctrl+digit re-arms, Ctrl+Tab cycles on), then
+/// Tab/Shift+Tab (and the horizontal ←/→) walk the ring, Enter/Space activate
+/// the focused control (only when no field captured them, so the rename field
+/// keeps typing and its Enter-to-confirm), and Esc disarms the ring.
+fn tab_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        ref key, modifiers, ref physical_key, ..
+    }) = event else {
+        return None;
+    };
+    if let Some(message) = app_chord(key, modifiers, physical_key) {
+        return Some(message);
+    }
+    if let Some(k) = crate::ui::focus::ring_key(&event, status) {
+        if matches!(k, crate::ui::focus::RingKey::Move { .. })
+            && status == iced::event::Status::Captured
+        {
+            return None;
+        }
+        return Some(match k {
+            crate::ui::focus::RingKey::Move { shift } => Message::TabFocusMove { forward: !shift },
+            crate::ui::focus::RingKey::Activate       => Message::TabFocusActivate,
+            crate::ui::focus::RingKey::Close          => Message::TabFocusClear,
+        });
+    }
+    // The bar is horizontal, so ←/→ walk it (when nothing captured them, so the
+    // rename field keeps its caret motion).
+    if status != iced::event::Status::Captured {
+        use keyboard::key::Named;
+        return match key {
+            keyboard::Key::Named(Named::ArrowRight) => Some(Message::TabFocusMove { forward: true }),
+            keyboard::Key::Named(Named::ArrowLeft)  => Some(Message::TabFocusMove { forward: false }),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Key handling while the Terminals tab holds the keyboard focus ring: app
+/// chords pass through, then Tab/Shift+Tab (and ↓/↑) walk the ring, Enter/Space
+/// activate the focused control (only when no field captured them, so the Name
+/// field keeps typing and its Enter-to-focus-terminal), and Esc disarms the ring.
+fn term_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        ref key, modifiers, ref physical_key, ..
+    }) = event else {
+        return None;
+    };
+    if let Some(message) = app_chord(key, modifiers, physical_key) {
+        return Some(message);
+    }
+    if let Some(k) = crate::ui::focus::ring_key(&event, status) {
+        if matches!(k, crate::ui::focus::RingKey::Move { .. })
+            && status == iced::event::Status::Captured
+        {
+            return None;
+        }
+        return Some(match k {
+            crate::ui::focus::RingKey::Move { shift } => Message::TermFocusMove { forward: !shift },
+            crate::ui::focus::RingKey::Activate       => Message::TermFocusActivate,
+            crate::ui::focus::RingKey::Close          => Message::TermFocusClear,
+        });
+    }
+    if status != iced::event::Status::Captured {
+        use keyboard::key::Named;
+        return match key {
+            keyboard::Key::Named(Named::ArrowDown) => Some(Message::TermFocusMove { forward: true }),
+            keyboard::Key::Named(Named::ArrowUp)   => Some(Message::TermFocusMove { forward: false }),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Key handling while the Receivers tab holds the keyboard focus ring: app
+/// chords pass through, then Tab/Shift+Tab (and ↓/↑) walk the ring, Enter/Space
+/// activate the focused control (only when no field captured them, so the form
+/// fields keep typing), and Esc disarms the ring.
+fn recv_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        ref key, modifiers, ref physical_key, ..
+    }) = event else {
+        return None;
+    };
+    if let Some(message) = app_chord(key, modifiers, physical_key) {
+        return Some(message);
+    }
+    if let Some(k) = crate::ui::focus::ring_key(&event, status) {
+        if matches!(k, crate::ui::focus::RingKey::Move { .. })
+            && status == iced::event::Status::Captured
+        {
+            return None;
+        }
+        return Some(match k {
+            crate::ui::focus::RingKey::Move { shift } => Message::RecvFocusMove { forward: !shift },
+            crate::ui::focus::RingKey::Activate       => Message::RecvFocusActivate,
+            crate::ui::focus::RingKey::Close          => Message::RecvFocusClear,
+        });
+    }
+    if status != iced::event::Status::Captured {
+        use keyboard::key::Named;
+        return match key {
+            keyboard::Key::Named(Named::ArrowDown) => Some(Message::RecvFocusMove { forward: true }),
+            keyboard::Key::Named(Named::ArrowUp)   => Some(Message::RecvFocusMove { forward: false }),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Key handling while the file-browser pane holds the keyboard focus ring:
+/// app chords still pass through (so Ctrl+Tab / Ctrl+Shift+arrows move focus
+/// back out), then Tab/Shift+Tab (and ↓/↑) walk the ring, Enter/Space activate
+/// the focused control, and Esc disarms the ring. Enter/Space only activate when
+/// no field captured them, so the inline folder-name input keeps typing and its
+/// own Enter-to-submit.
+fn fb_key_listener(
+    event:  iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        ref key, modifiers, ref physical_key, ..
+    }) = event else {
+        return None;
+    };
+    if let Some(message) = app_chord(key, modifiers, physical_key) {
+        return Some(message);
+    }
+    if let Some(k) = crate::ui::focus::ring_key(&event, status) {
+        if matches!(k, crate::ui::focus::RingKey::Move { .. })
+            && status == iced::event::Status::Captured
+        {
+            return None;
+        }
+        return Some(match k {
+            crate::ui::focus::RingKey::Move { shift } => Message::FbFocusMove { forward: !shift },
+            crate::ui::focus::RingKey::Activate       => Message::FbFocusActivate,
+            crate::ui::focus::RingKey::Close          => Message::FbFocusClear,
+        });
+    }
+    // Arrows also walk the ring, but only when nothing captured them (so arrows
+    // still move the caret in a focused folder-name field).
+    if status != iced::event::Status::Captured {
+        use keyboard::key::Named;
+        return match key {
+            keyboard::Key::Named(Named::ArrowDown) => Some(Message::FbFocusMove { forward: true }),
+            keyboard::Key::Named(Named::ArrowUp)   => Some(Message::FbFocusMove { forward: false }),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// Wrap pasted text with bracketed-paste markers if the terminal program
 /// has opted in via DECSET 2004. Without bracketing, multi-line pastes get
 /// interpreted as typed input — the first newline submits, the rest run as
@@ -5969,6 +9113,25 @@ fn paste_payload(text: &str, bracketed: bool) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// Whether a key press is one of the [`app_chord`]s, for text widgets to refuse.
+///
+/// The global listener sees chords *ahead of* iced's capture gate, but it only
+/// observes: a focused `text_editor` still acts on the same press. For most
+/// chords that's harmless cursor motion, but some aren't: `text_editor` maps
+/// Enter to a newline whatever modifiers are held, so Ctrl+Shift+Enter (accept
+/// the surfaced agent prompt) also typed a line break into the focused Notes
+/// body. Alt+<letter> typed its letter there too. Every editor's
+/// `key_binding` asks this first and drops the press, so a chord does its one
+/// job and nothing else.
+///
+/// `KeyPress` carries no physical key, so the numpad-only forms (NumLock-off
+/// keypad digits) aren't recognized here. Those arrive as navigation keys,
+/// which only move the caret.
+pub(crate) fn is_app_chord(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
+    let physical = keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+    app_chord(key, modifiers, &physical).is_some()
 }
 
 /// App-level chords, which outrank every widget.
@@ -5996,6 +9159,60 @@ fn app_chord(
     modifiers: keyboard::Modifiers,
     physical:  &keyboard::key::Physical,
 ) -> Option<Message> {
+    // Alt+←/→ slides the active *project* tab one slot; Alt+Shift+←/→ does the
+    // same for the active *agent* tab. Alt is otherwise unclaimed, so these
+    // leave editor word-motion (Ctrl+←/→) and pane cycling (Ctrl+Shift+←/→)
+    // untouched. Resolved here, ahead of the capture gate, so a focused editor
+    // or terminal can't swallow them. Must not fire when Ctrl is also down —
+    // that's a different chord.
+    if modifiers.alt() && !modifiers.control() {
+        match key {
+            keyboard::Key::Named(key::Named::ArrowRight) => {
+                return Some(if modifiers.shift() {
+                    Message::AgentPaneMoveActive { forward: true }
+                } else {
+                    Message::SessionMoveActive { forward: true }
+                });
+            }
+            keyboard::Key::Named(key::Named::ArrowLeft) => {
+                return Some(if modifiers.shift() {
+                    Message::AgentPaneMoveActive { forward: false }
+                } else {
+                    Message::SessionMoveActive { forward: false }
+                });
+            }
+            _ => {}
+        }
+
+        // Alt+<letter> jumps straight to a toolbox tool; Alt+<digit> opens the
+        // Profile at its Nth section. Unshifted only (Alt+Shift+arrows are the
+        // tab-move chords above). Resolved here, ahead of the capture gate, so
+        // the jump works from a focused editor or terminal. frms doesn't send
+        // Alt as a terminal meta prefix, so no shell binding is lost.
+        if !modifiers.shift() {
+            if let keyboard::Key::Character(s) = key {
+                match s.to_ascii_lowercase().as_str() {
+                    "p" => return Some(Message::PluginTabJump(PluginTab::Profile)),
+                    "n" => return Some(Message::PluginTabJump(PluginTab::Notes)),
+                    "d" => return Some(Message::PluginTabJump(PluginTab::Docs)),
+                    "t" => return Some(Message::PluginTabJump(PluginTab::Terminals)),
+                    "s" => return Some(Message::PluginTabJump(PluginTab::Receivers)),
+                    _   => {}
+                }
+                // Alt+1…8 → the Nth Profile section (number row). Out-of-range
+                // digits fall through to the terminal as the bare character.
+                if let Some(d) = s.chars().next().and_then(|c| c.to_digit(10)) {
+                    if let Some(section) = (d as usize)
+                        .checked_sub(1)
+                        .and_then(|i| crate::ui::plugin_panel::ProfileSection::ORDER.get(i))
+                    {
+                        return Some(Message::ProfileSectionJump(*section));
+                    }
+                }
+            }
+        }
+    }
+
     if !modifiers.control() {
         return None;
     }
@@ -6008,9 +9225,11 @@ fn app_chord(
     }
 
     // Ctrl+1…9 → jump straight to project session N (like browser tabs), from
-    // the number row or the numeric keypad.
+    // the number row or the numeric keypad, and arm the tab-bar focus ring on
+    // that tab so Tab then walks its rename/split/pin/close controls (Esc hands
+    // the keyboard back to the active pane).
     if let Some(index) = session_switch_chord(key, modifiers, physical) {
-        return Some(Message::SessionSelected(index));
+        return Some(Message::SessionSelectedArmed(index));
     }
 
     if modifiers.shift() {
@@ -6044,10 +9263,10 @@ fn app_chord(
                     // Ctrl+Shift+A → cycle focus through the active session's
                     // agent panes only (skips the toolbox, unlike Ctrl+Shift+→).
                     "a" => return Some(Message::CycleAgentPane { forward: true }),
-                    // Ctrl+Shift+N → new note from the selection. (C/V are the
-                    // clipboard pair and live in `handle_key`, behind the
-                    // capture gate.)
-                    "n" => return Some(Message::TerminalSendToNote),
+                    // Ctrl+Shift+N → open the New Note chooser (then T/S pick the
+                    // type). Turning a terminal/chat selection into a note still
+                    // lives on its floating "+ Note" button.
+                    "n" => return Some(Message::NotesNewOpened),
                     // Toolbox toggle / new agent / close focused agent.
                     "b" => return Some(Message::PluginPanelToggled),
                     // Ctrl+Shift+F → blow the toolbox up to the full window
@@ -6057,12 +9276,21 @@ fn app_chord(
                     // Ctrl+Shift+E → show/hide the file explorer beside the
                     // editor and agent panes.
                     "e" => return Some(Message::FileBrowserToggleCollapsed),
+                    // Ctrl+Shift+I → hide/show the SSH tool's left list of
+                    // categories and devices, handing its width to the detail
+                    // pane. The sibling of Ctrl+Shift+E's side-list toggle.
+                    // Harmless when the SSH tool isn't on screen.
+                    "i" => return Some(Message::ReceiverToggleTree),
                     // Ctrl+Shift+D → open this project's Database tool. D for
                     // Database, the obvious key for it; the docs search that
                     // used to hold it moved to S (for _specs).
                     "d" => return Some(Message::CenterTabSelected(
                         crate::session::CenterTab::Database,
                     )),
+                    // Ctrl+Shift+P → toggle "Use a proxy" on the Database tool
+                    // (P for Proxy), opening the Database tab so the change
+                    // shows. Sits beside Ctrl+Shift+D for Database.
+                    "p" => return Some(Message::DbToggleUseProxy),
                     // Ctrl+Shift+S → jump straight to the Docs search over this
                     // project's _specs / _docs, caret already in the field.
                     "s" => return Some(Message::DocsOpen),
@@ -6077,9 +9305,11 @@ fn app_chord(
                     // than the conventional F because F expands the toolbox,
                     // and Ctrl+F belongs to the CLI running in the pane.
                     "l" => return Some(Message::FindToggled),
-                    // Quick "new agent" — resolved against the user's
-                    // default tool in `update` (no prefs access here).
-                    "t" => return Some(Message::NewDefaultAgent),
+                    // Ctrl+Shift+T → open the Agents dialog on its New-agent
+                    // form (same as Ctrl+Shift+M, which lands on the create tab).
+                    // T for "new Tab/agent"; the form lets you name it and pick a
+                    // tool/model rather than spawning a bare default pane.
+                    "t" => return Some(Message::AgentsDialogOpened),
                     "w" => return Some(Message::CloseActiveAgent),
                     // Ctrl+Shift+Q → quit the app (same hard-shutdown path as
                     // the title-bar X and the header Quit button).
@@ -6690,6 +9920,23 @@ mod key_tests {
 #[cfg(test)]
 mod chord_tests {
     use super::*;
+
+    /// Text editors refuse exactly the app chords — so Ctrl+Shift+Enter answers
+    /// the agent prompt without also typing a newline into a focused note —
+    /// while plain editing keys still reach them.
+    #[test]
+    fn editors_yield_app_chords_but_keep_editing_keys() {
+        let cs = Modifiers::CTRL | Modifiers::SHIFT;
+        assert!(is_app_chord(&Key::Named(Named::Enter), cs), "prompt accept");
+        assert!(is_app_chord(&Key::Character("r".into()), cs), "prompt reject");
+        assert!(is_app_chord(&Key::Character("n".into()), Modifiers::ALT), "Alt+N → Notes");
+
+        assert!(!is_app_chord(&Key::Named(Named::Enter), Modifiers::empty()));
+        assert!(!is_app_chord(&Key::Named(Named::Enter), Modifiers::SHIFT));
+        assert!(!is_app_chord(&Key::Character("n".into()), Modifiers::empty()));
+        assert!(!is_app_chord(&Key::Character("c".into()), Modifiers::CTRL), "copy");
+        assert!(!is_app_chord(&Key::Character("v".into()), cs), "Ctrl+Shift+V stays the widget's");
+    }
     use iced::keyboard::key::{Code, Named, Physical};
     use iced::keyboard::{Key, Modifiers};
 
@@ -6717,6 +9964,22 @@ mod chord_tests {
         assert!(matches!(named(Named::ArrowLeft,  m), Some(Message::CyclePane { forward: false })));
         assert!(matches!(named(Named::ArrowDown,  m), Some(Message::CycleAttention { forward: true })));
         assert!(matches!(named(Named::ArrowUp,    m), Some(Message::CycleAttention { forward: false })));
+    }
+
+    /// Alt+←/→ slide the active project tab; adding Shift slides the active
+    /// agent tab. Alt is unclaimed elsewhere, so they resolve pre-gate without
+    /// shadowing Ctrl+←/→ (editor word-motion) or Ctrl+Shift+←/→ (pane cycle).
+    #[test]
+    fn alt_arrows_move_the_active_tab() {
+        let alt = Modifiers::ALT;
+        let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
+        assert!(matches!(named(Named::ArrowRight, alt), Some(Message::SessionMoveActive { forward: true })));
+        assert!(matches!(named(Named::ArrowLeft,  alt), Some(Message::SessionMoveActive { forward: false })));
+        assert!(matches!(named(Named::ArrowRight, alt_shift), Some(Message::AgentPaneMoveActive { forward: true })));
+        assert!(matches!(named(Named::ArrowLeft,  alt_shift), Some(Message::AgentPaneMoveActive { forward: false })));
+        // The neighbouring Ctrl chords must be untouched.
+        assert!(matches!(named(Named::ArrowRight, Modifiers::CTRL | Modifiers::SHIFT), Some(Message::CyclePane { forward: true })));
+        assert!(named(Named::ArrowRight, Modifiers::CTRL).is_none());
     }
 
     /// Same story for the other keys iced's text widgets swallow: PageUp/Down
@@ -6795,5 +10058,59 @@ mod chord_tests {
         assert!(named(Named::Enter, Modifiers::empty()).is_none());
         assert!(chord(Key::Character("c".into()), Modifiers::CTRL).is_none());
         assert!(chord(Key::Character("z".into()), Modifiers::CTRL | Modifiers::SHIFT).is_none());
+    }
+}
+
+#[cfg(test)]
+mod agent_base_dir_tests {
+    use super::resolve_agent_base_dir;
+    use std::path::PathBuf;
+
+    /// A scratch project tree: `<tmp>/proj/src/ui` plus a sibling `<tmp>/other`.
+    fn tree(tag: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("frms-basedir-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join("src/ui")).unwrap();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        std::fs::write(proj.join("README.md"), "x").unwrap();
+        (base, proj)
+    }
+
+    #[test]
+    fn blank_or_root_runs_at_the_project_root() {
+        let (base, proj) = tree("root");
+        assert_eq!(resolve_agent_base_dir(&proj, ""), Ok(None));
+        assert_eq!(resolve_agent_base_dir(&proj, "   "), Ok(None));
+        assert_eq!(resolve_agent_base_dir(&proj, "."), Ok(None));
+        assert_eq!(resolve_agent_base_dir(&proj, &proj.to_string_lossy()), Ok(None));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn subfolders_resolve_relative_whether_typed_relative_or_absolute() {
+        let (base, proj) = tree("sub");
+        let want = Ok(Some(PathBuf::from("src/ui")));
+        assert_eq!(resolve_agent_base_dir(&proj, "src/ui"), want);
+        assert_eq!(resolve_agent_base_dir(&proj, " src/ui/ "), want);
+        assert_eq!(resolve_agent_base_dir(&proj, &proj.join("src/ui").to_string_lossy()), want);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn missing_paths_and_non_folders_are_rejected() {
+        let (base, proj) = tree("bad");
+        assert!(resolve_agent_base_dir(&proj, "nope").is_err());
+        assert!(resolve_agent_base_dir(&proj, "README.md").is_err(), "a file is not a folder");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn folders_outside_the_project_are_kept_absolute() {
+        let (base, proj) = tree("outside");
+        let want = Ok(Some(base.join("other").canonicalize().unwrap()));
+        assert_eq!(resolve_agent_base_dir(&proj, "../other"), want, "`..` may escape the project");
+        assert_eq!(resolve_agent_base_dir(&proj, &base.join("other").to_string_lossy()), want);
+        let _ = std::fs::remove_dir_all(base);
     }
 }

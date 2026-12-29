@@ -29,6 +29,7 @@ baseurl=$PUBLIC_URL
 enabled=1
 gpgcheck=0
 metadata_expire=1h
+optional_metadata_types=appstream
 
 [sp-frms-vpn]
 name=SodaPop Systems — frms (VPN)
@@ -36,6 +37,7 @@ baseurl=$VPN_URL
 enabled=0
 gpgcheck=0
 metadata_expire=1h
+optional_metadata_types=appstream
 EOF
 
 echo "Added SodaPop 'frms' DNF repo ($REPO_FILE)."

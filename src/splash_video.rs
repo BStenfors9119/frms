@@ -19,7 +19,9 @@ use tokio::io::AsyncReadExt;
 #[allow(dead_code)]
 pub async fn ensure_yt_dlp() -> Result<PathBuf, String> {
     // 1a. Check $PATH
-    let which = tokio::process::Command::new("which")
+    let (prog, lead) = crate::port::spawn::host("which");
+    let which = tokio::process::Command::new(&prog)
+        .args(&lead)
         .arg("yt-dlp")
         .output()
         .await;
@@ -45,7 +47,9 @@ pub async fn ensure_yt_dlp() -> Result<PathBuf, String> {
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| format!("mkdir: {e}"))?;
 
-    let status = tokio::process::Command::new("curl")
+    let (prog, lead) = crate::port::spawn::host("curl");
+    let status = tokio::process::Command::new(&prog)
+        .args(&lead)
         .args([
             "-fsSL", "-o", cache_path.to_str().unwrap(),
             "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp",
@@ -58,7 +62,9 @@ pub async fn ensure_yt_dlp() -> Result<PathBuf, String> {
         return Err("yt-dlp download failed".into());
     }
 
-    let _ = tokio::process::Command::new("chmod")
+    let (prog, lead) = crate::port::spawn::host("chmod");
+    let _ = tokio::process::Command::new(&prog)
+        .args(&lead)
         .args(["+x", cache_path.to_str().unwrap()])
         .status().await;
 
@@ -91,7 +97,9 @@ where
                 // a plain OS pipe with no tokio async I/O registration.  This
                 // lets us hand the fd cleanly to ffmpeg's stdin without any
                 // epoll conflict that would close the pipe prematurely.
-                let mut ytdlp_cmd = std::process::Command::new(&yt_dlp);
+                let (yd_prog, yd_lead) = crate::port::spawn::host(&yt_dlp.to_string_lossy());
+                let mut ytdlp_cmd = std::process::Command::new(&yd_prog);
+                ytdlp_cmd.args(&yd_lead);
                 if let Some(node) = find_node() {
                     ytdlp_cmd.arg("--js-runtimes")
                              .arg(format!("node:{}", node.display()));
@@ -121,7 +129,9 @@ where
                 // supported conversion with no raw-fd gymnastics.
                 let ffmpeg_stdin = std::process::Stdio::from(ytdlp_child.stdout.take().unwrap());
 
-                let mut ffmpeg = match tokio::process::Command::new("ffmpeg")
+                let (ff_prog, ff_lead) = crate::port::spawn::host("ffmpeg");
+                let mut ffmpeg = match tokio::process::Command::new(&ff_prog)
+                    .args(&ff_lead)
                     .args([
                         "-i",      "pipe:0",
                         "-vf",     "scale=854:480",
@@ -215,7 +225,9 @@ fn try_audio(
     audio_fmt:   &str,
 ) -> Option<Vec<std::process::Child>> {
     // Build yt-dlp command for the best audio-only stream.
-    let mut ytdlp_cmd = std::process::Command::new(yt_dlp);
+    let (yd_prog, yd_lead) = crate::port::spawn::host(&yt_dlp.to_string_lossy());
+    let mut ytdlp_cmd = std::process::Command::new(&yd_prog);
+    ytdlp_cmd.args(&yd_lead);
     if let Some(node) = find_node() {
         ytdlp_cmd.arg("--js-runtimes")
                  .arg(format!("node:{}", node.display()));
@@ -240,7 +252,9 @@ fn try_audio(
         _       => &["-f", "alsa", "default"],
     };
 
-    let mut ffmpeg_cmd = std::process::Command::new("ffmpeg");
+    let (ff_prog, ff_lead) = crate::port::spawn::host("ffmpeg");
+    let mut ffmpeg_cmd = std::process::Command::new(&ff_prog);
+    ffmpeg_cmd.args(&ff_lead);
     ffmpeg_cmd.args(["-i", "pipe:0", "-vn"])
               .args(ffmpeg_out_args)
               .stdin(ytdlp_stdout)
@@ -256,7 +270,8 @@ fn try_audio(
 /// Probe common Node.js install locations (nvm, system, etc.) so yt-dlp can
 /// solve YouTube's JS challenges.
 fn find_node() -> Option<PathBuf> {
-    if let Ok(out) = std::process::Command::new("which").arg("node").output() {
+    let (prog, lead) = crate::port::spawn::host("which");
+    if let Ok(out) = std::process::Command::new(&prog).args(&lead).arg("node").output() {
         if out.status.success() {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !p.is_empty() {

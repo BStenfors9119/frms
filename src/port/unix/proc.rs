@@ -9,7 +9,9 @@ impl Proc for Sys {
         let mut procs = Vec::new();
 
         // pid / rss(KiB) / %cpu / comm / full args — `=` suffixes suppress headers.
-        let output = std::process::Command::new("ps")
+        let (prog, lead) = crate::port::spawn::host("ps");
+        let output = std::process::Command::new(&prog)
+            .args(&lead)
             .args(["-eo", "pid=,rss=,pcpu=,comm=,args="])
             .output();
 

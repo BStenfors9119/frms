@@ -36,9 +36,6 @@ pub enum AgentKind {
 }
 
 impl AgentKind {
-    pub const ALL: &'static [AgentKind] =
-        &[AgentKind::Build, AgentKind::Research, AgentKind::Chat];
-
     /// Positional tab-label prefix ("Build 1", "Research 2", …).
     pub fn label(self) -> &'static str {
         match self {
@@ -96,6 +93,80 @@ impl AgentKind {
 impl std::fmt::Display for AgentKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.menu_label())
+    }
+}
+
+// ── reasoning effort ──────────────────────────────────────────────────────────
+
+/// Reasoning effort for a Claude agent session, passed as `claude --effort
+/// <level>` at spawn. The levels mirror the CLI's own (`low, medium, high,
+/// xhigh, max`); `Default` omits the flag and leaves the CLI on its built-in
+/// effort.
+///
+/// Effort is Claude-only — `devin`/`gemini` take no such flag — so only Claude
+/// `Build` panes and the (Claude-only) chat panes ever emit it. A pane running
+/// another tool still carries the choice (so it survives a tool switch) but
+/// never passes it; see [`crate::session::spawn_agent_pane`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Effort {
+    #[default]
+    Default,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub const ALL: &'static [Effort] = &[
+        Effort::Default, Effort::Low, Effort::Medium,
+        Effort::High, Effort::Xhigh, Effort::Max,
+    ];
+
+    /// Label shown in the picker.
+    pub fn label(self) -> &'static str {
+        match self {
+            Effort::Default => "Default",
+            Effort::Low     => "Low",
+            Effort::Medium  => "Medium",
+            Effort::High    => "High",
+            Effort::Xhigh   => "Xhigh",
+            Effort::Max     => "Max",
+        }
+    }
+
+    /// Stable token for persistence (also the CLI's own level name).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Default => "default",
+            Effort::Low     => "low",
+            Effort::Medium  => "medium",
+            Effort::High    => "high",
+            Effort::Xhigh   => "xhigh",
+            Effort::Max     => "max",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "default" => Some(Effort::Default),
+            "low"     => Some(Effort::Low),
+            "medium"  => Some(Effort::Medium),
+            "high"    => Some(Effort::High),
+            "xhigh"   => Some(Effort::Xhigh),
+            "max"     => Some(Effort::Max),
+            _         => None,
+        }
+    }
+
+    /// The value for `claude --effort <level>`, or `None` for `Default` — which
+    /// omits the flag so the CLI keeps its own default effort.
+    pub fn cli_arg(self) -> Option<&'static str> {
+        match self {
+            Effort::Default => None,
+            other           => Some(other.as_str()),
+        }
     }
 }
 
@@ -263,35 +334,176 @@ pub enum AiTool {
     /// others: running `gemini` once signs in with the user's Google account,
     /// so frms never handles a key.
     Gemini,
+    /// A user-defined CLI, registered at runtime from the user's prefs (see
+    /// [`register_custom_tool`] and [`CustomToolDef`]). The `u32` indexes the
+    /// live registry and is stable for the run — which is all a pane needs,
+    /// since panes persist their tool by [`AiTool::as_str`] token, not by index.
+    Custom(u32),
+}
+
+// ── custom (user-defined) tools ───────────────────────────────────────────────
+
+/// A registered custom tool. Every field is a leaked `&'static` (via [`intern`] /
+/// `Box::leak`), so an [`AiTool::Custom`] stays `Copy` and returns `&'static`
+/// exactly like a built-in variant. Registration is rare and user-driven, so the
+/// bounded leak matches the live-model-list rationale above.
+#[derive(Clone, Copy, Debug)]
+struct CustomTool {
+    label:           &'static str,
+    token:           &'static str,
+    binary:          &'static str,
+    /// `""` when the user gave no install command.
+    install_command: &'static str,
+    /// `""` when the user gave no sign-in hint.
+    login_hint:      &'static str,
+    models:          &'static [ToolModel],
+}
+
+/// The registry behind [`AiTool::Custom`]. Slots are `Option` so removing a tool
+/// leaves a tombstone rather than shifting every later tool's index — the `u32`
+/// an `AiTool::Custom` carries must stay stable for the life of the process.
+static CUSTOM_TOOLS: RwLock<Vec<Option<CustomTool>>> = RwLock::new(Vec::new());
+
+/// Fallback model list for a custom id that no longer resolves (a removed tool a
+/// pane still points at): just the tool-agnostic "let the CLI choose" entry.
+const DEFAULT_ONLY: &[ToolModel] =
+    &[ToolModel { label: "Default", token: "default", cli_arg: None }];
+
+/// Owned, serialisable definition of a custom tool — what prefs stores and the
+/// editor edits. Registered into the live registry via [`register_custom_tool`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CustomToolDef {
+    pub label:           String,
+    pub token:           String,
+    pub binary:          String,
+    pub install_command: String,
+    pub login_hint:      String,
+    pub models:          Vec<CustomModelDef>,
+}
+
+/// One selectable model of a [`CustomToolDef`]. `cli_arg` empty means "omit
+/// `--model`" (the tool picks its own default).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CustomModelDef {
+    pub label:   String,
+    pub token:   String,
+    pub cli_arg: String,
+}
+
+/// Turn a free-text label into a stable, filesystem-safe persistence token:
+/// lowercased, every run of non-alphanumerics collapsed to a single `-`, ends
+/// trimmed. `"Mistral Vibe"` → `"mistral-vibe"`. Empty input yields `""`.
+pub fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in s.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.extend(c.to_lowercase());
+            dash = false;
+        } else if !out.is_empty() && !dash {
+            out.push('-');
+            dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Register (or update) a custom tool from its owned definition, leaking its
+/// strings into the live registry, and return the [`AiTool`] that now denotes it.
+/// A tool whose `token` already exists is updated in place (same id), so editing
+/// one keeps every pane that points at it pointing at the new definition.
+pub fn register_custom_tool(def: &CustomToolDef) -> AiTool {
+    let mut models = vec![ToolModel::default()];
+    for m in &def.models {
+        let arg = m.cli_arg.trim();
+        models.push(ToolModel {
+            label:   intern(m.label.trim()),
+            token:   intern(m.token.trim()),
+            cli_arg: (!arg.is_empty()).then(|| intern(arg)),
+        });
+    }
+    let tool = CustomTool {
+        label:           intern(def.label.trim()),
+        token:           intern(def.token.trim()),
+        binary:          intern(def.binary.trim()),
+        install_command: intern(def.install_command.trim()),
+        login_hint:      intern(def.login_hint.trim()),
+        models:          Box::leak(models.into_boxed_slice()),
+    };
+    let mut reg = CUSTOM_TOOLS.write().unwrap();
+    if let Some(i) = reg.iter().position(|s| s.as_ref().is_some_and(|t| t.token == tool.token)) {
+        reg[i] = Some(tool);
+        AiTool::Custom(i as u32)
+    } else {
+        reg.push(Some(tool));
+        AiTool::Custom((reg.len() - 1) as u32)
+    }
+}
+
+/// Tombstone the custom tool with `token`, dropping it from [`AiTool::all`]
+/// without renumbering the others. No-op if there isn't one.
+pub fn remove_custom_tool(token: &str) {
+    let mut reg = CUSTOM_TOOLS.write().unwrap();
+    if let Some(i) = reg.iter().position(|s| s.as_ref().is_some_and(|t| t.token == token)) {
+        reg[i] = None;
+    }
+}
+
+/// The registered custom tool at `id`, or `None` if its slot was tombstoned.
+fn custom(id: u32) -> Option<CustomTool> {
+    CUSTOM_TOOLS.read().unwrap().get(id as usize).copied().flatten()
 }
 
 impl AiTool {
-    pub const ALL: &'static [AiTool] = &[AiTool::Claude, AiTool::Windsurf, AiTool::Gemini];
+    /// The built-in tools followed by every live custom tool, in registration
+    /// order (tombstoned slots skipped). Replaces the old `ALL` const now that
+    /// the set is dynamic; callers that need a slice can borrow the `Vec`.
+    pub fn all() -> Vec<AiTool> {
+        let mut v = vec![AiTool::Claude, AiTool::Windsurf, AiTool::Gemini];
+        let reg = CUSTOM_TOOLS.read().unwrap();
+        for (i, slot) in reg.iter().enumerate() {
+            if slot.is_some() {
+                v.push(AiTool::Custom(i as u32));
+            }
+        }
+        v
+    }
+
+    /// Whether this is a user-defined tool (as opposed to a built-in).
+    pub fn is_custom(self) -> bool {
+        matches!(self, AiTool::Custom(_))
+    }
 
     /// Human-readable name for the picker and Profile tab.
     pub fn label(self) -> &'static str {
         match self {
-            AiTool::Claude   => "Claude Code",
-            AiTool::Windsurf => "Windsurf",
-            AiTool::Gemini   => "Gemini CLI",
+            AiTool::Claude    => "Claude Code",
+            AiTool::Windsurf  => "Windsurf",
+            AiTool::Gemini    => "Gemini CLI",
+            AiTool::Custom(id) => custom(id).map(|t| t.label).unwrap_or("Custom tool"),
         }
     }
 
     /// The executable frms spawns in the PTY.
     pub fn binary(self) -> &'static str {
         match self {
-            AiTool::Claude   => "claude",
-            AiTool::Windsurf => "devin",
-            AiTool::Gemini   => "gemini",
+            AiTool::Claude    => "claude",
+            AiTool::Windsurf  => "devin",
+            AiTool::Gemini    => "gemini",
+            AiTool::Custom(id) => custom(id).map(|t| t.binary).unwrap_or(""),
         }
     }
 
     /// Stable token for persistence.
     pub fn as_str(self) -> &'static str {
         match self {
-            AiTool::Claude   => "claude",
-            AiTool::Windsurf => "windsurf",
-            AiTool::Gemini   => "gemini",
+            AiTool::Claude    => "claude",
+            AiTool::Windsurf  => "windsurf",
+            AiTool::Gemini    => "gemini",
+            AiTool::Custom(id) => custom(id).map(|t| t.token).unwrap_or("custom"),
         }
     }
 
@@ -300,7 +512,12 @@ impl AiTool {
             "claude"   => Some(AiTool::Claude),
             "windsurf" => Some(AiTool::Windsurf),
             "gemini"   => Some(AiTool::Gemini),
-            _          => None,
+            // A custom tool is matched by its registered token. Registration
+            // happens at launch (from prefs) before any saved pane/default-tool
+            // token is resolved, so this sees every user-defined tool.
+            other      => CUSTOM_TOOLS.read().unwrap().iter().enumerate()
+                .find(|(_, slot)| slot.as_ref().is_some_and(|t| t.token == other))
+                .map(|(i, _)| AiTool::Custom(i as u32)),
         }
     }
 
@@ -315,6 +532,9 @@ impl AiTool {
             AiTool::Windsurf => *WINDSURF_MODELS_LIVE.read().unwrap(),
             // No requery endpoint, so the seed is the whole list (no `*_LIVE`).
             AiTool::Gemini   => GEMINI_MODELS,
+            // The user's own list (always led by `Default`); the agnostic
+            // `Default` entry as a fallback if the slot was tombstoned.
+            AiTool::Custom(id) => custom(id).map(|t| t.models).unwrap_or(DEFAULT_ONLY),
         }
     }
 
@@ -343,6 +563,9 @@ impl AiTool {
             // Gemini's `/model` opens an interactive picker rather than taking a
             // model id as an argument, so there is no line to type — respawn.
             AiTool::Gemini   => None,
+            // We don't know a custom CLI's in-REPL switch syntax, so respawn with
+            // a fresh `--model` (the generic, always-correct path).
+            AiTool::Custom(_) => None,
         }
     }
 
@@ -364,7 +587,15 @@ impl AiTool {
             AiTool::Claude   => "npm install -g @anthropic-ai/claude-code",
             AiTool::Windsurf => "curl -fsSL https://cli.devin.ai/install.sh | bash",
             AiTool::Gemini   => "npm install -g @google/gemini-cli",
+            // `""` when the user gave none — callers (Profile) must check.
+            AiTool::Custom(id) => custom(id).map(|t| t.install_command).unwrap_or(""),
         }
+    }
+
+    /// Whether this tool advertises a one-shot install command (built-ins always
+    /// do; a custom tool only if the user filled one in).
+    pub fn has_install_command(self) -> bool {
+        !self.install_command().is_empty()
     }
 
     /// One-line reminder of how to sign in once the tool is installed. Both CLIs
@@ -377,6 +608,10 @@ impl AiTool {
                 "run 'devin auth login' once to sign in with your existing Windsurf subscription.",
             AiTool::Gemini =>
                 "run 'gemini' once to sign in with your Google account (no API key).",
+            AiTool::Custom(id) => {
+                let hint = custom(id).map(|t| t.login_hint).unwrap_or("");
+                if hint.is_empty() { "sign in however this tool expects (frms handles no keys)." } else { hint }
+            }
         }
     }
 }
@@ -451,6 +686,12 @@ pub struct ChatPane {
     /// `Research`, Sonnet for `Chat`. Changing it takes effect on the next
     /// turn; `--resume` carries the conversation over, so nothing is lost.
     pub model: ToolModel,
+    /// Directory each `claude -p` turn runs in, relative to the session's
+    /// project root (`None` = the root). See [`PendingPane::base_dir`].
+    pub base_dir: Option<std::path::PathBuf>,
+    /// Reasoning effort for this pane's `claude -p` turns (see [`Effort`]).
+    /// Applied on the next turn via `--effort`; `Default` omits the flag.
+    pub effort: Effort,
     /// Open find-in-conversation, or `None` when the find bar is closed.
     pub find: Option<ChatFind>,
 }
@@ -539,6 +780,8 @@ impl ChatPane {
             unread:      false,
             follow_tail: true,
             model:       ToolModel::default(),
+            effort:      Effort::default(),
+            base_dir:    None,
             find:        None,
         }
     }
@@ -579,7 +822,14 @@ pub struct PendingPane {
     pub id:    TerminalId,
     pub tool:  AiTool,
     pub model: ToolModel,
+    /// Reasoning effort to launch the CLI at (Claude only; see [`Effort`]).
+    pub effort: Effort,
     pub name:  Option<String>,
+    /// Working directory for the CLI, *relative to the session's project root*
+    /// (`None` = the root itself). Chosen in the Agents dialog so an agent can
+    /// be scoped to one part of a project; kept relative so a saved session
+    /// still resolves after the project folder moves.
+    pub base_dir: Option<std::path::PathBuf>,
     /// True when the user stopped this pane from the Agents dialog, as opposed
     /// to a tab whose CLI has simply never been started.
     ///
@@ -652,6 +902,27 @@ impl AgentPane {
             AgentPane::Terminal(t) => t.agent_model,
             AgentPane::Pending(p)  => p.model,
             AgentPane::Chat(c)     => c.model,
+        }
+    }
+
+    /// The reasoning effort this pane is set to (Claude only; see [`Effort`]).
+    /// Persists as the level's token, and is preserved across stop/restart and
+    /// model-switch respawns so a pane keeps the effort the user chose for it.
+    pub fn effort_choice(&self) -> Effort {
+        match self {
+            AgentPane::Terminal(t) => t.agent_effort,
+            AgentPane::Pending(p)  => p.effort,
+            AgentPane::Chat(c)     => c.effort,
+        }
+    }
+
+    /// The pane's base directory relative to its session's project root, or
+    /// `None` when it runs at the root (see [`PendingPane::base_dir`]).
+    pub fn base_dir(&self) -> Option<&std::path::Path> {
+        match self {
+            AgentPane::Terminal(t) => t.agent_base_dir.as_deref(),
+            AgentPane::Pending(p)  => p.base_dir.as_deref(),
+            AgentPane::Chat(c)     => c.base_dir.as_deref(),
         }
     }
 
@@ -876,7 +1147,8 @@ mod tests {
     #[test]
     fn pending_pane_has_no_terminal_and_raises_no_alert() {
         let pane = AgentPane::Pending(PendingPane {
-            id: 4, tool: AiTool::Claude, model: ToolModel::default(), name: None,
+            id: 4, tool: AiTool::Claude, model: ToolModel::default(),
+            effort: Effort::default(), name: None, base_dir: None,
             stopped: false,
         });
         assert!(pane.is_pending());
@@ -893,7 +1165,7 @@ mod tests {
     fn a_stopped_pane_is_pending_but_must_not_self_start() {
         let pending = |stopped| PendingPane {
             id: 5, tool: AiTool::Claude, model: ToolModel::default(),
-            name: Some("planning".into()), stopped,
+            effort: Effort::default(), name: Some("planning".into()), base_dir: None, stopped,
         };
         let stopped = AgentPane::Pending(pending(true));
         assert!(stopped.is_pending());
@@ -964,7 +1236,8 @@ mod tests {
     fn pending_pane_reports_its_tool_model_and_name() {
         let opus = *AiTool::Claude.model_by_token("opus-4-8").unwrap();
         let mut pane = AgentPane::Pending(PendingPane {
-            id: 9, tool: AiTool::Windsurf, model: opus, name: None, stopped: false,
+            id: 9, tool: AiTool::Windsurf, model: opus,
+            effort: Effort::default(), name: None, base_dir: None, stopped: false,
         });
         pane.set_name(Some("planning".to_string()));
 
@@ -975,5 +1248,67 @@ mod tests {
         // Model lists are per-tool: a Claude model means nothing to `devin`.
         assert!(pane.accepts_models_from(AiTool::Windsurf));
         assert!(!pane.accepts_models_from(AiTool::Claude));
+    }
+
+    fn def(token: &str, binary: &str, models: &[(&str, &str)]) -> CustomToolDef {
+        CustomToolDef {
+            label:  token.to_string(),
+            token:  token.to_string(),
+            binary: binary.to_string(),
+            install_command: String::new(),
+            login_hint:      String::new(),
+            models: models.iter().map(|(l, a)| CustomModelDef {
+                label: l.to_string(), token: slugify(l), cli_arg: a.to_string(),
+            }).collect(),
+        }
+    }
+
+    #[test]
+    fn slugify_tokens_are_stable_and_safe() {
+        assert_eq!(slugify("Mistral Vibe"), "mistral-vibe");
+        assert_eq!(slugify("  GPT-5.5!! "), "gpt-5-5");
+        assert_eq!(slugify("___"), "");
+        // Tokens are kept ASCII-safe: non-ascii letters collapse to separators.
+        assert_eq!(slugify("Vibe (beta)"), "vibe-beta");
+    }
+
+    #[test]
+    fn custom_tool_registers_and_resolves_by_token() {
+        // Unique token so the shared registry can't collide with another test.
+        let tool = register_custom_tool(&def("mistral-reg", "mistral", &[("Large", "mistral-large")]));
+        assert!(tool.is_custom());
+        assert_eq!(tool.label(), "mistral-reg");
+        assert_eq!(tool.binary(), "mistral");
+        // A registered token resolves back to the same tool.
+        assert_eq!(AiTool::from_str("mistral-reg"), Some(tool));
+        // The list always leads with the agnostic Default, then the user's models.
+        let models = tool.models();
+        assert_eq!(models[0].token, "default");
+        assert!(models.iter().any(|m| m.token == "large" && m.cli_arg == Some("mistral-large")));
+        assert!(AiTool::all().contains(&tool));
+        // A custom CLI respawns on a model change (no known in-REPL switch).
+        assert!(tool.model_command(*tool.default_model()).is_none());
+    }
+
+    #[test]
+    fn removing_a_tool_keeps_other_ids_stable() {
+        let a = register_custom_tool(&def("rm-a", "abin", &[]));
+        let b = register_custom_tool(&def("rm-b", "bbin", &[]));
+        assert_ne!(a, b);
+        remove_custom_tool("rm-a");
+        // b keeps its id (no renumbering), a is gone from the live list.
+        assert_eq!(AiTool::from_str("rm-b"), Some(b));
+        assert_eq!(AiTool::from_str("rm-a"), None);
+        assert!(!AiTool::all().contains(&a));
+        assert!(AiTool::all().contains(&b));
+    }
+
+    #[test]
+    fn editing_in_place_keeps_the_same_tool_id() {
+        let first  = register_custom_tool(&def("edit-me", "oldbin", &[]));
+        // Re-registering the same token updates in place and returns the same id.
+        let second = register_custom_tool(&def("edit-me", "newbin", &[]));
+        assert_eq!(first, second);
+        assert_eq!(second.binary(), "newbin");
     }
 }

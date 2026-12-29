@@ -293,6 +293,13 @@ pub struct ReceiversState {
     /// Collapse the credential form + connect actions so a live SSH terminal
     /// can use the full panel height. Toggled from the detail view header.
     pub connection_collapsed: bool,
+    /// Hide the left tree (the list of categories/clients and their devices)
+    /// so the detail pane — and any live SSH terminal — gets the full width.
+    /// Transient UI state (never persisted); toggled from the tree header.
+    pub tree_hidden: bool,
+    /// Reveal the password field as plain text instead of masking it. Transient
+    /// UI state (never persisted); reset whenever a different receiver loads.
+    pub show_password: bool,
     next_id:     u64,
     /// File this inventory persists to, captured once at `load()`. `None`
     /// disables saving entirely — tests construct state with `None` (or a temp
@@ -330,6 +337,8 @@ impl ReceiversState {
             ssh:     Vec::new(),
             status:  None,
             connection_collapsed: false,
+            tree_hidden: false,
+            show_password: false,
             next_id,
             persist_path: receivers_path(),
         }
@@ -353,6 +362,33 @@ impl ReceiversState {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    /// An empty, non-persisting inventory for tests in other modules (the UI
+    /// focus-ring tests). `persist_path: None` keeps mutations from ever
+    /// touching the real `~/.frms/receivers.json`.
+    #[cfg(test)]
+    pub fn load_empty_for_test() -> Self {
+        Self {
+            containers: Vec::new(),
+            receivers:  Vec::new(),
+            expanded:   HashSet::new(),
+            selected_container: None,
+            selected_receiver:  None,
+            name_input:     String::new(),
+            host_input:     String::new(),
+            user_input:     String::new(),
+            password_input: String::new(),
+            port_input:     String::new(),
+            import:  None,
+            ssh:     Vec::new(),
+            status:  None,
+            connection_collapsed: false,
+            tree_hidden: false,
+            show_password: false,
+            next_id: 1,
+            persist_path: None,
+        }
     }
 
     // ── tree queries ────────────────────────────────────────────────────────
@@ -634,6 +670,8 @@ impl ReceiversState {
         if let Some(r) = self.receivers.iter().find(|r| r.id == id) {
             self.selected_receiver  = Some(id);
             self.selected_container = Some(r.container);
+            // Never carry a revealed password across to another receiver.
+            self.show_password = false;
             self.name_input     = r.name.clone();
             self.host_input     = r.host.clone();
             self.user_input     = r.username.clone();
@@ -644,6 +682,7 @@ impl ReceiversState {
 
     fn clear_receiver_selection(&mut self) {
         self.selected_receiver = None;
+        self.show_password = false;
         self.name_input.clear();
         self.host_input.clear();
         self.user_input.clear();
@@ -1023,6 +1062,8 @@ mod tests {
             ssh:     Vec::new(),
             status:  None,
             connection_collapsed: false,
+            tree_hidden: false,
+            show_password: false,
             next_id: 1,
             // No persistence: keeps mutating tests from clobbering the real
             // ~/.frms/receivers.json. The disk path is exercised separately by

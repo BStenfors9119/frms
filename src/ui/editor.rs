@@ -2,7 +2,7 @@ use iced::{Alignment, Background, Border, Color, ContentFit, Element, Font, Leng
 use iced::alignment::Horizontal;
 use iced::keyboard::{self, key};
 use iced::widget::text::{LineHeight, Wrapping};
-use iced::widget::{button, column, container, image, row, scrollable, text, text_editor, text_input, Column, Space};
+use iced::widget::{button, column, container, image, mouse_area, row, scrollable, text, text_editor, text_input, tooltip, Column, Space};
 
 /// Height of the chat composer: tall enough for ~4 lines before its own
 /// vertical scroll kicks in.
@@ -42,10 +42,10 @@ use crate::app::Message;
 use crate::claude_prompt::PendingPrompt;
 use crate::db_panel::DbPanel;
 use crate::editor::{EditorState, PreviewKind};
-use crate::fonts::{ICON_FONT, UI_FONT};
+use crate::fonts::{ICON_FONT, RESET_FONT, UI_FONT};
 use crate::session::CenterTab;
 use crate::terminal::TerminalId;
-use crate::theme::TerminalFontScale;
+use crate::theme::{TerminalFontScale, ThemeColors};
 use crate::ui::buttons;
 
 pub fn view<'a>(
@@ -58,14 +58,23 @@ pub fn view<'a>(
     prompt_source:   Option<TerminalId>,
     renaming:        &'a Option<(TerminalId, String)>,
     strip_overflow:  bool,
+    session_id:      usize,
+    dragging_pane:   Option<usize>,
+    // `(pane id, style)` of a just-moved agent tab's fading move-highlight.
+    agent_flash:     Option<(TerminalId, buttons::FlashStyle)>,
     cloud_sql_creds: &'a str,
     band:            Color,
+    colors:          ThemeColors,
+    db_neighbor_accent: Color,
     terminal_font_scale: TerminalFontScale,
     show_line_numbers: bool,
+    db_focus:           Option<usize>,
 ) -> Element<'a, Message> {
     let tab_content: Element<'_, Message> = match active_tab {
         CenterTab::Editor   => editor_view(state, show_line_numbers),
-        CenterTab::Database => crate::ui::db_panel::query_tab(db, cloud_sql_creds),
+        CenterTab::Database => {
+            crate::ui::db_panel::query_tab(db, cloud_sql_creds, colors, db_neighbor_accent, db_focus)
+        }
         CenterTab::Claude(tid) => claude_view(
             panes, tid, active_terminal, pending_prompt, prompt_source, terminal_font_scale,
         ),
@@ -74,7 +83,7 @@ pub fn view<'a>(
     Column::new()
         .spacing(0)
         .height(Length::Fill)
-        .push(tab_bar(active_tab, panes, renaming, strip_overflow, band))
+        .push(tab_bar(active_tab, panes, renaming, strip_overflow, session_id, dragging_pane, agent_flash, band))
         .push(tab_content)
         .into()
 }
@@ -186,6 +195,14 @@ fn editor_view<'a>(state: &'a EditorState, show_line_numbers: bool) -> Element<'
 fn code_view<'a>(state: &'a EditorState, show_line_numbers: bool) -> Element<'a, Message> {
     let editor = text_editor(&state.content)
         .on_action(Message::EditorAction)
+        // App chords (Ctrl+Shift+Enter, Alt+<letter>, …) must not also edit the
+        // file — see `crate::app::is_app_chord`.
+        .key_binding(|kp| {
+            if crate::app::is_app_chord(&kp.key, kp.modifiers) {
+                return None;
+            }
+            iced::widget::text_editor::Binding::from_key_press(kp)
+        })
         .font(Font::MONOSPACE)
         .size(CODE_TEXT_SIZE)
         .line_height(LineHeight::Relative(CODE_LINE_HEIGHT));
@@ -478,6 +495,9 @@ fn chat_view(chat: &ChatPane) -> Element<'_, Message> {
         .height(Length::Fixed(CHAT_INPUT_HEIGHT))
         .key_binding(move |kp| {
             use iced::widget::text_editor::Binding;
+            if crate::app::is_app_chord(&kp.key, kp.modifiers) {
+                return None;
+            }
             // Enter sends, Shift+Enter inserts a newline — the convention every
             // chat UI uses, and the reason this widget needs custom bindings.
             if kp.key == keyboard::Key::Named(key::Named::Enter) && !kp.modifiers.shift() {
@@ -592,11 +612,14 @@ fn chat_bubble_style(role: ChatRole, mark: Option<bool>) -> container::Style {
 }
 
 fn tab_bar<'a>(
-    active:    CenterTab,
-    panes:     &'a [AgentPane],
-    renaming:  &'a Option<(TerminalId, String)>,
-    overflow:  bool,
-    band:      Color,
+    active:      CenterTab,
+    panes:       &'a [AgentPane],
+    renaming:    &'a Option<(TerminalId, String)>,
+    overflow:    bool,
+    session_id:  usize,
+    dragging:    Option<usize>,
+    agent_flash: Option<(TerminalId, buttons::FlashStyle)>,
+    band:        Color,
 ) -> Element<'a, Message> {
     // The Editor/Database tabs stay pinned on the left; the agent tabs (and
     // the "New Agent" button that follows them) live in their own strip below.
@@ -633,8 +656,16 @@ fn tab_bar<'a>(
                 .unwrap_or_else(|| format!("{} {}", p.kind().label(), i + 1));
             // Only offer a close button when more than one Claude tab exists —
             // a session always keeps at least one (see `close_claude_terminal`).
+            let flash_style = agent_flash
+                .filter(|(id, _)| *id == p.id())
+                .map(|(_, s)| s);
             claude_tab_button(
-                label, selected, p.id(), panes.len() > 1, p.needs_attention(), p.is_live(), i, band,
+                label, selected, p.id(), panes.len() > 1, p.needs_attention(), p.is_live(),
+                // Only a Build pane with a live PTY can be restarted — a pending
+                // or stopped tab offers "Start again" in its body instead, and a
+                // chat pane owns no process between turns.
+                p.as_terminal().is_some(), i,
+                session_id, dragging == Some(i), flash_style, band,
             )
         };
         claude_tabs = claude_tabs.push(tab);
@@ -777,14 +808,18 @@ fn tab_button(
 /// `index` is the pane's position in the strip, which doubles as its
 /// Ctrl+Shift+<digit> shortcut for the first nine.
 fn claude_tab_button(
-    label:    String,
-    selected: bool,
-    tid:      TerminalId,
-    closable: bool,
-    waiting:  bool,
-    live:     bool,
-    index:    usize,
-    band:     Color,
+    label:      String,
+    selected:   bool,
+    tid:        TerminalId,
+    closable:   bool,
+    waiting:    bool,
+    live:       bool,
+    restartable: bool,
+    index:      usize,
+    session_id: usize,
+    dragging:   bool,
+    flash:      Option<buttons::FlashStyle>,
+    band:       Color,
 ) -> Element<'static, Message> {
     let fg = if selected {
         Color::from_rgb(0.96, 0.95, 0.93)
@@ -799,6 +834,11 @@ fn claude_tab_button(
     let mut inner = row![]
         .spacing(4)
         .align_y(Alignment::Center);
+
+    // Grab handle at the tab's leading edge — grab it and drag to reorder.
+    // Inside the tab (not beside it) so it's clear which tab you're grabbing;
+    // its mouse_area captures the press so it never doubles as a tab-select.
+    inner = inner.push(agent_grip(session_id, index, fg));
 
     // Ctrl+Shift+1…9 jumps straight to an agent pane, so label each tab with
     // its digit — the same badge `ui::session_bar` puts on project tabs for
@@ -827,6 +867,22 @@ fn claude_tab_button(
         .push(label)
         .push(edit_btn);
 
+    // ↻ kills this agent's CLI and relaunches a fresh one in the same tab —
+    // the recovery for a session that has wedged (e.g. an accidental Ctrl+Z
+    // suspended it). The glyph lives in RESET_FONT, not ICON_FONT (Noto Sans
+    // Symbols 2 has no Arrows block). Only shown for a live Build terminal; a
+    // stopped/pending tab uses "Start again" and a chat pane has no process.
+    if restartable {
+        let restart_btn = button(text("\u{21BB}").font(RESET_FONT).size(12))
+            .on_press(Message::ClaudeSessionRestarted(tid))
+            .padding([2, 6])
+            .style(buttons::embedded_icon(fg));
+        inner = inner.push(crate::ui::with_tip(
+            restart_btn,
+            "Restart this agent (relaunches the CLI; the conversation is lost)",
+        ));
+    }
+
     if closable {
         let close_btn = button(text("✕").font(ICON_FONT).size(12))
             .on_press(Message::ClaudeSessionClosed(tid))
@@ -838,11 +894,56 @@ fn claude_tab_button(
     let tab = button(inner)
         .on_press(Message::CenterTabSelected(CenterTab::Claude(tid)))
         .padding([buttons::PADDING[0], 10]);
-    if waiting {
+    // The tab being dragged wears the ghost outline, marking the slot it will
+    // drop into; neighbours have slid aside around it (reorder is live).
+    let tab_el: Element<'static, Message> = if dragging {
+        tab.style(buttons::drag_ghost(band)).into()
+    } else if matches!(flash, Some(fs) if fs.intensity > 0.02) {
+        tab.style(buttons::flash_tab(flash.unwrap())).into()
+    } else if waiting {
         tab.style(buttons::attention_tab(selected)).into()
     } else {
         tab.style(buttons::agent_tab(band, selected)).into()
-    }
+    };
+
+    // A keyboard move just landed this tab here: the fading glow halo lets the
+    // eye follow the jump (`None` when this isn't the moved tab).
+    let tab_el = crate::ui::session_bar::flash_ring(tab_el, flash);
+
+    // Whole tab is the drop target while a drag is in flight — cursor entering
+    // any part of it reorders it into this slot, which is what makes the move
+    // visible. `on_enter` is a no-op unless a drag is active (the handler
+    // guards on `dragging_pane`) and there's no `on_press`, so ordinary clicks
+    // still fall through to the tab button and select it.
+    mouse_area(tab_el)
+        .on_enter(Message::AgentPaneDragOver { session: session_id, index })
+        .into()
+}
+
+/// The ☰ grab handle at an agent tab's leading edge. Press starts the reorder
+/// (`AgentPaneDragStart`) and, because the mouse_area captures the left-press,
+/// never also selects the tab. The drop target is the whole tab (see
+/// `claude_tab_button`), and the global mouse-up finalizes it
+/// (`Message::TabDragReleased`). Carries `session_id` so a drag in a split slot
+/// reorders that slot's session. ☰ (U+2630) is in Noto Sans Symbols 2.
+fn agent_grip(
+    session_id: usize,
+    index:      usize,
+    fg:         Color,
+) -> Element<'static, Message> {
+    let color = Color { a: 0.55, ..fg };
+    let glyph = text("\u{2630}")
+        .font(ICON_FONT)
+        .size(12)
+        .style(move |_: &Theme| iced::widget::text::Style { color: Some(color) });
+    let area = mouse_area(container(glyph).padding([0, 2]))
+        .interaction(iced::mouse::Interaction::Grab)
+        .on_press(Message::AgentPaneDragStart { session: session_id, index });
+    tooltip(area, text("Drag to reorder").font(UI_FONT).size(11), tooltip::Position::Bottom)
+        .gap(4)
+        .padding(6)
+        .style(container::rounded_box)
+        .into()
 }
 
 fn tab_bar_bg(_theme: &Theme) -> container::Style {

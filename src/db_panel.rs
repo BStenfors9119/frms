@@ -254,14 +254,17 @@ pub struct DbPanel {
     pub port_combo:        combo_box::State<String>,
     pub database_combo:    combo_box::State<String>,
     pub user_combo:        combo_box::State<String>,
+    /// One dropdown per Cloud SQL connection-name segment.
+    pub project_combo:     combo_box::State<String>,
+    pub region_combo:      combo_box::State<String>,
     pub instance_combo:    combo_box::State<String>,
     /// The Cloud SQL Auth Proxy this panel manages, if any. Only reachable
-    /// while the provider is GCP Cloud SQL, but kept across a provider change
-    /// so a running proxy is never silently orphaned.
+    /// while "Use a proxy" is checked, but kept across an unchecking so a
+    /// running proxy is never silently orphaned.
     pub proxy:             ProxyState,
     /// Collapsed state of the Cloud SQL section inside the connection form.
     /// Starts expanded so the proxy controls are visible the first time the
-    /// provider is switched to Cloud SQL.
+    /// box is checked.
     pub proxy_collapsed:   bool,
 }
 
@@ -277,6 +280,8 @@ impl Default for DbPanel {
             port_combo:       combo_box::State::new(history.port.clone()),
             database_combo:   combo_box::State::new(history.database.clone()),
             user_combo:       combo_box::State::new(history.user.clone()),
+            project_combo:    combo_box::State::new(history.project.clone()),
+            region_combo:     combo_box::State::new(history.region.clone()),
             instance_combo:   combo_box::State::new(history.instance.clone()),
             proxy:            ProxyState::default(),
             proxy_collapsed:  false,
@@ -378,6 +383,8 @@ impl DbPanel {
             &port_s,
             &self.config.database,
             &self.config.user,
+            &self.config.cloud_sql_project,
+            &self.config.cloud_sql_region,
             &self.config.cloud_sql_instance,
         );
         self.history.save();
@@ -385,6 +392,8 @@ impl DbPanel {
         self.port_combo     = combo_box::State::new(self.history.port.clone());
         self.database_combo = combo_box::State::new(self.history.database.clone());
         self.user_combo     = combo_box::State::new(self.history.user.clone());
+        self.project_combo  = combo_box::State::new(self.history.project.clone());
+        self.region_combo   = combo_box::State::new(self.history.region.clone());
         self.instance_combo = combo_box::State::new(self.history.instance.clone());
     }
 
@@ -397,7 +406,7 @@ impl DbPanel {
         ProxySpec {
             binary:      String::new(),
             credentials: credentials.trim().to_string(),
-            instance:    self.config.cloud_sql_instance.trim().to_string(),
+            instance:    self.config.cloud_sql_connection_name(),
             address:     String::from(PROXY_ADDRESS),
             // A blank port field parses to 0; fall back to the engine default
             // so Start doesn't fail on a technicality.
@@ -408,16 +417,15 @@ impl DbPanel {
         }
     }
 
-    /// Whether the Cloud SQL section applies — the proxy only makes sense for
-    /// a managed GCP instance.
+    /// Whether the user has opted to connect through the Cloud SQL Auth Proxy.
     pub fn cloud_sql(&self) -> bool {
-        self.config.provider == crate::db::DbProvider::GcpCloudSql
+        self.config.use_proxy
     }
 
     /// Whether the Cloud SQL section should be rendered. Normally that's just
-    /// "the provider is GCP", but a proxy that is up (or coming up) keeps the
-    /// section on screen whatever the provider now says — switching the picker
-    /// must never strand a running child with no Stop button.
+    /// "Use a proxy is checked", but a proxy that is up (or coming up) keeps the
+    /// section on screen even after the box is cleared — unchecking it must
+    /// never strand a running child with no Stop button.
     pub fn show_cloud_sql(&self) -> bool {
         self.cloud_sql() || self.proxy.running().is_some() || self.proxy.is_starting()
     }

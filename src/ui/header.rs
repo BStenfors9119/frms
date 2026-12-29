@@ -7,10 +7,67 @@ use crate::fonts::{ICON_FONT, RESET_FONT, UI_FONT};
 use crate::stats::{ClaudeStats, ProcStats, RefreshInterval, UsageWindow};
 use crate::theme::ThemeColors;
 use crate::ui::buttons;
+use crate::ui::focus;
 
 /// The amber the usage bars use for "getting close" — reused for the stale-stats
 /// note so a degraded readout carries the same visual weight as a filling bar.
 const WARN: Color = Color::from_rgb(234.0 / 255.0, 179.0 / 255.0, 8.0 / 255.0);
+
+/// One stop on the header's keyboard focus ring, in visual (Tab) order: the left
+/// column top-to-bottom (the two usage bars, Clean up, Refresh, the interval
+/// pick-list), then the right column left-to-right (toolbox, Quit, collapse).
+/// When the header is collapsed only the collapse toggle remains. The two
+/// read-only memory/usage progress bars aren't controls, so they aren't stops
+/// (the usage bars are — a click opens the per-model breakdown).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HeaderFocus {
+    UsageSession,
+    UsageWeek,
+    Cleanup,
+    Refresh,
+    Interval,
+    Plugin,
+    Quit,
+    Collapse,
+}
+
+impl HeaderFocus {
+    /// The message this stop activates on Enter/Space — the same one its control
+    /// uses. The interval pick-list returns `None`: it can't be key-opened, so
+    /// the app cycles it to its next option instead (see the `HeaderFocusActivate`
+    /// handler), mirroring the other pick-list rings.
+    pub fn activate(&self) -> Option<Message> {
+        match self {
+            HeaderFocus::UsageSession => Some(Message::UsageBreakdownOpened(UsageWindow::FiveHour)),
+            HeaderFocus::UsageWeek    => Some(Message::UsageBreakdownOpened(UsageWindow::SevenDay)),
+            HeaderFocus::Cleanup      => Some(Message::CleanupDialogOpened),
+            HeaderFocus::Refresh      => Some(Message::StatsRefresh),
+            HeaderFocus::Plugin       => Some(Message::PluginPanelToggled),
+            HeaderFocus::Quit         => Some(Message::Quit),
+            HeaderFocus::Collapse     => Some(Message::HeaderToggleCollapse),
+            HeaderFocus::Interval     => None,
+        }
+    }
+}
+
+/// The header's focus ring in visual (Tab) order. Must mirror exactly what
+/// [`view`] renders — collapsed is just the toggle; expanded is the left column
+/// then the right — or the highlight and the index disagree.
+pub fn focus_targets(collapsed: bool) -> Vec<HeaderFocus> {
+    if collapsed {
+        return vec![HeaderFocus::Collapse];
+    }
+    vec![
+        HeaderFocus::UsageSession,
+        HeaderFocus::UsageWeek,
+        HeaderFocus::Cleanup,
+        HeaderFocus::Refresh,
+        HeaderFocus::Interval,
+        HeaderFocus::Plugin,
+        HeaderFocus::Quit,
+        HeaderFocus::Collapse,
+    ]
+}
 
 pub fn view(
     plugin_visible:   bool,
@@ -20,7 +77,12 @@ pub fn view(
     refresh_interval: RefreshInterval,
     collapsed:        bool,
     colors:           ThemeColors,
+    focus:            Option<usize>,
 ) -> Element<'static, Message> {
+    // Resolve the ring index to the stop it points at, so each control can light
+    // exactly the one it owns.
+    let targets = focus_targets(collapsed);
+    let cur: Option<HeaderFocus> = focus.and_then(|i| targets.get(i).copied());
     // Header chrome reads as a distinct strip — surface tinted toward the
     // active text color for contrast in both light and dark modes.
     let header_bg = mix(colors.surface, colors.text, 0.10);
@@ -40,7 +102,7 @@ pub fn view(
         return container(
             row![
                 iced::widget::Space::with_width(Length::Fill),
-                collapse_btn,
+                focus::highlight_themed(collapse_btn, cur == Some(HeaderFocus::Collapse)),
             ]
             .align_y(Alignment::Center)
             .padding([2, 12]),
@@ -106,9 +168,16 @@ pub fn view(
     .font(UI_FONT);
 
     let left_col = column![
-        row![session_bar, week_bar].spacing(16),
-        proc_tracker(procs),
-        row![refresh_btn, interval_picker, stale_note]
+        row![
+            focus::highlight_themed_w(session_bar, cur == Some(HeaderFocus::UsageSession), Length::Fill),
+            focus::highlight_themed_w(week_bar, cur == Some(HeaderFocus::UsageWeek), Length::Fill),
+        ].spacing(16),
+        proc_tracker(procs, cur),
+        row![
+            focus::highlight_themed(refresh_btn, cur == Some(HeaderFocus::Refresh)),
+            focus::highlight_themed(interval_picker, cur == Some(HeaderFocus::Interval)),
+            stale_note,
+        ]
             .spacing(8)
             .align_y(Alignment::Center),
     ]
@@ -134,9 +203,9 @@ pub fn view(
         .style(buttons::danger);
 
     let right_col = row![
-        plugin_btn,
-        quit_btn,
-        collapse_btn,
+        focus::highlight_themed(plugin_btn, cur == Some(HeaderFocus::Plugin)),
+        focus::highlight_themed(quit_btn, cur == Some(HeaderFocus::Quit)),
+        focus::highlight_themed(collapse_btn, cur == Some(HeaderFocus::Collapse)),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -214,7 +283,7 @@ fn usage_bar(
 /// Compact summary of every `claude` process on the machine — count, total
 /// resident memory (with its share of system RAM), and aggregate CPU — plus a
 /// bar showing the memory share, matching the usage bars above it.
-fn proc_tracker(procs: &ProcStats) -> Element<'static, Message> {
+fn proc_tracker(procs: &ProcStats, cur: Option<HeaderFocus>) -> Element<'static, Message> {
     let frac  = procs.mem_fraction();
     let label = format!(
         "Claude procs  {}   ·   Mem {} ({:.0}%)   ·   CPU {:.0}%",
@@ -224,8 +293,20 @@ fn proc_tracker(procs: &ProcStats) -> Element<'static, Message> {
         procs.total_cpu_pct(),
     );
 
+    // "Clean up" sits to the left of the readout: it opens a dialog listing the
+    // IDE's running agents, longest-idle first, to reclaim their CLI processes.
+    let cleanup_btn = focus::highlight_themed(
+        button(text("Clean up").font(UI_FONT).size(buttons::TEXT_SIZE))
+            .on_press(Message::CleanupDialogOpened)
+            .padding([2, 8])
+            .style(buttons::secondary),
+        cur == Some(HeaderFocus::Cleanup),
+    );
+
     column![
-        text(label).font(UI_FONT).size(13),
+        row![cleanup_btn, text(label).font(UI_FONT).size(13)]
+            .spacing(8)
+            .align_y(Alignment::Center),
         progress_bar(0.0..=1.0, frac)
             .width(Length::Fill)
             .height(Length::Fixed(14.0))
@@ -268,5 +349,27 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
         g: a.g + (b.g - a.g) * t,
         b: a.b + (b.b - a.b) * t,
         a: 1.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapsed_is_just_the_toggle() {
+        assert_eq!(focus_targets(true), vec![HeaderFocus::Collapse]);
+    }
+
+    #[test]
+    fn expanded_lists_left_column_then_right() {
+        assert_eq!(
+            focus_targets(false),
+            vec![
+                HeaderFocus::UsageSession, HeaderFocus::UsageWeek,
+                HeaderFocus::Cleanup, HeaderFocus::Refresh, HeaderFocus::Interval,
+                HeaderFocus::Plugin, HeaderFocus::Quit, HeaderFocus::Collapse,
+            ],
+        );
     }
 }

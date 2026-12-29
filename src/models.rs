@@ -42,7 +42,9 @@ fn fetch_sync() -> Refresh {
 
     // Same auth + transport as `stats::read_usage`: the CLI's OAuth token, the
     // oauth beta header, and curl (no Rust TLS dependency in this app).
-    let output = Command::new("curl")
+    let (prog, lead) = crate::port::spawn::host("curl");
+    let output = Command::new(&prog)
+        .args(&lead)
         .args([
             "-sf", // silent, and fail the process on an HTTP error status
             "-H", &format!("Authorization: Bearer {token}"),

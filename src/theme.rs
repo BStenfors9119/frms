@@ -45,6 +45,19 @@ impl Palette {
             _ => None,
         }
     }
+
+    /// The adjacent colour family, used when something needs a second hue that
+    /// still moves with the theme — e.g. a companion accent beside the primary.
+    /// Always lands on a hued palette (never Grays), so the companion reads as
+    /// a distinct colour rather than a neutral.
+    pub fn neighbor(self) -> Palette {
+        match self {
+            Palette::Blues   => Palette::Greens,
+            Palette::Greens  => Palette::Yellows,
+            Palette::Yellows => Palette::Blues,
+            Palette::Grays   => Palette::Blues,
+        }
+    }
 }
 
 impl Default for Palette {

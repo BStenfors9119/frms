@@ -11,6 +11,7 @@ mod db_panel;
 mod docs;
 mod splash_video;
 mod claude_prompt;
+mod claude_setup;
 mod stats;
 mod editor;
 mod file_browser;
@@ -27,6 +28,7 @@ mod prefs;
 mod receivers;
 mod scp;
 mod session;
+mod spec;
 mod telemetry;
 mod terminal;
 mod terminals;
@@ -38,6 +40,12 @@ mod version;
 use iced::{Size, window};
 
 fn main() -> iced::Result {
+    // Guarantee stdin/stdout/stderr are open before anything can spawn a child
+    // process. A desktop launch can start frms with 0/1/2 closed, which makes
+    // libstd abort inside the forked child when spawning an agent CLI with
+    // piped stdio (see port::startup::ensure_std_streams). Must run first.
+    port::startup::ensure_std_streams();
+
     let mut args = std::env::args().skip(1);
     let first = args.next();
 

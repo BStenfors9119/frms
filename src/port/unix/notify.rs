@@ -24,7 +24,9 @@ impl Notify for Sys {
             // `--app-name`/`--icon=frms` tie the toast to frms' installed
             // `.desktop` icon where the daemon honours it; both are ignored
             // gracefully when it doesn't.
-            let _ = std::process::Command::new("notify-send")
+            let (prog, lead) = crate::port::spawn::host("notify-send");
+            let _ = std::process::Command::new(&prog)
+                .args(&lead)
                 .args(["--app-name=frms", "--icon=frms", &summary, &body])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

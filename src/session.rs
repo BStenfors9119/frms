@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::agent::{AgentKind, AgentPane, AiTool, PendingPane, ToolModel};
+use crate::agent::{AgentKind, AgentPane, AiTool, Effort, PendingPane, ToolModel};
 use crate::claude_prompt::PendingPrompt;
 use crate::db_panel::DbPanel;
 use crate::docs::DocsState;
@@ -33,22 +33,35 @@ pub fn claude_on_path() -> bool {
 /// tells the user exactly how to get the tool, while leaving them a usable shell
 /// in the pane. Re-running an agent pane after installing picks the CLI up.
 fn spawn_agent_pane(
-    id:    TerminalId,
-    dir:   Option<&std::path::Path>,
-    tool:  AiTool,
-    model: ToolModel,
+    id:       TerminalId,
+    dir:      Option<&std::path::Path>,
+    base_dir: Option<std::path::PathBuf>,
+    tool:     AiTool,
+    model:    ToolModel,
+    effort:   Effort,
 ) -> TerminalPane {
     if tool.on_path() {
         // Pin the model with `--model <id>` when the user picked one; the
         // default entry has `cli_arg: None` and omits the flag, letting the CLI
         // choose. `cli_arg` is tool-native, so this works for every tool.
-        let args: Vec<String> = match model.cli_arg {
+        let mut args: Vec<String> = match model.cli_arg {
             Some(id) => vec!["--model".to_string(), id.to_string()],
             None     => Vec::new(),
         };
+        // Reasoning effort is Claude-only (`claude --effort <level>`); other
+        // tools have no such flag, so leave it off their argument list even
+        // when a choice is carried on the pane.
+        if tool == AiTool::Claude {
+            if let Some(level) = effort.cli_arg() {
+                args.push("--effort".to_string());
+                args.push(level.to_string());
+            }
+        }
         if let Ok(mut pane) = TerminalPane::spawn_args(id, tool.binary(), &args, &[], dir) {
             pane.agent_tool  = tool;
             pane.agent_model = model;
+            pane.agent_effort = effort;
+            pane.agent_base_dir = base_dir;
             pane.agent_cli_ready = true;
             return pane;
         }
@@ -66,10 +79,12 @@ fn spawn_agent_pane(
     let (prog, args) = crate::port::shell::guidance_shell(&lines);
     let mut pane = TerminalPane::spawn_args(id, &prog, &args, &[], dir)
         .unwrap_or_else(|e| panic!("Failed to spawn fallback shell for agent pane {id}: {e}"));
-    // Remember the user's tool/model choice so it persists and is applied once
-    // the CLI becomes available on a later respawn.
+    // Remember the user's tool/model/effort choice so it persists and is applied
+    // once the CLI becomes available on a later respawn.
     pane.agent_tool  = tool;
     pane.agent_model = model;
+    pane.agent_effort = effort;
+    pane.agent_base_dir = base_dir;
     pane
 }
 
@@ -110,6 +125,9 @@ pub struct Session {
     /// `Build` pane (Claude Code in a PTY); native chat panes arrive later.
     pub panes:            Vec<AgentPane>,
     pub active_terminal:  TerminalId,
+    /// While the user is dragging an agent tab to reorder it, the index of the
+    /// pane being dragged within `panes`. `None` when no drag is in progress.
+    pub dragging_pane:    Option<usize>,
     pub url_input:        String,
     pub browser_url:      String,
     pub screenshot_bytes: Option<Vec<u8>>,
@@ -181,7 +199,9 @@ impl Session {
                 id:      first_term,
                 tool:    pane0_tool,
                 model:   *pane0_tool.default_model(),
+                effort:  Effort::default(),
                 name:    None,
+                base_dir: None,
                 stopped: false,
             }),
         ];
@@ -203,6 +223,7 @@ impl Session {
             docs:             DocsState::default(),
             editor:           EditorState::new(),
             active_terminal:  first_term,
+            dragging_pane:    None,
             panes,
             url_input:        String::from("http://localhost:3000"),
             browser_url:      String::new(),
@@ -246,25 +267,31 @@ impl Session {
     /// the tab bar derives, and the ✎ rename still applies afterwards either way.
     pub fn add_agent(
         &mut self,
-        id:    TerminalId,
-        kind:  AgentKind,
-        tool:  AiTool,
-        model: ToolModel,
-        name:  Option<String>,
+        id:     TerminalId,
+        kind:   AgentKind,
+        tool:   AiTool,
+        model:  ToolModel,
+        effort: Effort,
+        name:   Option<String>,
+        base_dir: Option<PathBuf>,
     ) -> TerminalId {
         let name = name
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty());
+        // An empty relative path is the project root — store that as `None`.
+        let base_dir = base_dir.filter(|d| !d.as_os_str().is_empty());
         if kind.is_agentic() {
             self.panes.push(AgentPane::Pending(PendingPane {
-                id, tool, model, name, stopped: false,
+                id, tool, model, effort, name, base_dir, stopped: false,
             }));
         } else {
             let mut chat = crate::agent::ChatPane::new(id, kind);
             // Chat panes are Claude-only, so a Claude model carries over as an
             // override; anything else leaves them on their kind's own model.
-            chat.model = model;
-            chat.name  = name;
+            chat.model  = model;
+            chat.effort = effort;
+            chat.name   = name;
+            chat.base_dir = base_dir;
             self.panes.push(AgentPane::Chat(chat));
         }
         id
@@ -301,9 +328,11 @@ impl Session {
         if !self.panes[pos].can_stop() {
             return false;
         }
-        let tool  = self.panes[pos].tool();
-        let model = self.panes[pos].model_choice();
-        let name  = self.panes[pos].name().map(str::to_owned);
+        let tool   = self.panes[pos].tool();
+        let model  = self.panes[pos].model_choice();
+        let effort = self.panes[pos].effort_choice();
+        let name   = self.panes[pos].name().map(str::to_owned);
+        let base_dir = self.panes[pos].base_dir().map(PathBuf::from);
 
         if let Some(t) = self.panes[pos].as_terminal_mut() {
             if let Ok(mut c) = t.child.lock() {
@@ -311,7 +340,7 @@ impl Session {
             }
         }
         self.panes[pos] = AgentPane::Pending(PendingPane {
-            id, tool, model, name, stopped: true,
+            id, tool, model, effort, name, base_dir, stopped: true,
         });
 
         // A question the stopped CLI had raised can never be answered now.
@@ -335,6 +364,16 @@ impl Session {
         true
     }
 
+    /// The absolute directory an agent with base directory `rel` (relative to
+    /// the project root) runs in. Falls back to the project root when `rel` is
+    /// `None` or no longer exists — a folder deleted or renamed since the agent
+    /// was created shouldn't leave the CLI unable to start.
+    pub fn agent_dir(&self, rel: Option<&std::path::Path>) -> PathBuf {
+        rel.map(|r| self.working_dir.join(r))
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(|| self.working_dir.clone())
+    }
+
     pub fn spawn_pending(&mut self, id: TerminalId) -> bool {
         let Some(pos) = self.panes.iter().position(|p| p.id() == id) else {
             return false;
@@ -342,10 +381,13 @@ impl Session {
         let AgentPane::Pending(p) = &self.panes[pos] else {
             return false;
         };
-        let (tool, model, name) = (p.tool, p.model, p.name.clone());
+        let (tool, model, effort, name) = (p.tool, p.model, p.effort, p.name.clone());
+        let base_dir = p.base_dir.clone();
 
-        let dir = Some(self.working_dir.as_path());
-        let mut pane = AgentPane::Terminal(spawn_agent_pane(id, dir, tool, model));
+        let dir = self.agent_dir(base_dir.as_deref());
+        let mut pane = AgentPane::Terminal(
+            spawn_agent_pane(id, Some(&dir), base_dir, tool, model, effort),
+        );
         pane.set_name(name);
         self.panes[pos] = pane;
         true
@@ -375,12 +417,18 @@ impl Session {
             return false;
         }
         let name = self.panes[pos].name().map(str::to_owned);
+        // Keep the effort the pane was launched at — a model switch shouldn't
+        // silently reset reasoning effort.
+        let effort = self.panes[pos].effort_choice();
+        let base_dir = self.panes[pos].base_dir().map(PathBuf::from);
         if let Some(t) = self.panes[pos].as_terminal() {
             let _ = t.child.lock().map(|mut c| c.kill());
         }
 
-        let dir = Some(self.working_dir.as_path());
-        let mut pane = AgentPane::Terminal(spawn_agent_pane(new_id, dir, tool, model));
+        let dir = self.agent_dir(base_dir.as_deref());
+        let mut pane = AgentPane::Terminal(
+            spawn_agent_pane(new_id, Some(&dir), base_dir, tool, model, effort),
+        );
         pane.set_name(name);
         self.panes[pos] = pane;
 
@@ -484,10 +532,10 @@ mod tests {
         let mut s = session();
         let model = *AiTool::Claude.default_model();
 
-        s.add_agent(2, AgentKind::Build, AiTool::Claude, model, Some("infra".into()));
+        s.add_agent(2, AgentKind::Build, AiTool::Claude, model, Effort::default(), Some("infra".into()), None);
         assert_eq!(s.panes[1].name(), Some("infra"));
 
-        s.add_agent(3, AgentKind::Chat, AiTool::Claude, model, Some("  spec  ".into()));
+        s.add_agent(3, AgentKind::Chat, AiTool::Claude, model, Effort::default(), Some("  spec  ".into()), None);
         assert_eq!(s.panes[2].name(), Some("spec"), "surrounding space is not part of the name");
     }
 
@@ -498,10 +546,42 @@ mod tests {
         let mut s = session();
         let model = *AiTool::Claude.default_model();
 
-        s.add_agent(2, AgentKind::Build, AiTool::Claude, model, None);
+        s.add_agent(2, AgentKind::Build, AiTool::Claude, model, Effort::default(), None, None);
         assert_eq!(s.panes[1].name(), None);
 
-        s.add_agent(3, AgentKind::Build, AiTool::Claude, model, Some("   ".into()));
+        s.add_agent(3, AgentKind::Build, AiTool::Claude, model, Effort::default(), Some("   ".into()), None);
         assert_eq!(s.panes[2].name(), None, "a field of spaces is no name");
+    }
+
+    /// A Build pane carries the effort the user chose it with, and keeps it when
+    /// stopped — stopping reclaims the process, not the session's settings.
+    #[test]
+    fn a_build_pane_keeps_its_effort_across_stop() {
+        let mut s = session();
+        let model = *AiTool::Claude.default_model();
+
+        s.add_agent(2, AgentKind::Build, AiTool::Claude, model, Effort::High, Some("deep".into()), None);
+        assert_eq!(s.panes[1].effort_choice(), Effort::High);
+    }
+
+    /// An agent started in a subfolder keeps it, and an empty one means the
+    /// project root; the run directory falls back to the root when the folder
+    /// has since vanished.
+    #[test]
+    fn a_pane_keeps_its_base_dir_and_resolves_it_against_the_root() {
+        let mut s = session();
+        let model = *AiTool::Claude.default_model();
+
+        s.add_agent(2, AgentKind::Build, AiTool::Claude, model, Effort::default(), None,
+            Some(PathBuf::from("pkg")));
+        assert_eq!(s.panes[1].base_dir(), Some(std::path::Path::new("pkg")));
+
+        s.add_agent(3, AgentKind::Chat, AiTool::Claude, model, Effort::default(), None,
+            Some(PathBuf::new()));
+        assert_eq!(s.panes[2].base_dir(), None, "empty path is the root");
+
+        let missing = std::path::Path::new("frms-definitely-not-here-xyz");
+        assert_eq!(s.agent_dir(Some(missing)), s.working_dir);
+        assert_eq!(s.agent_dir(None), s.working_dir);
     }
 }

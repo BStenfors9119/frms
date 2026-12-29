@@ -270,6 +270,22 @@ pub struct TerminalPane {
     /// (drives `--model` and persistence). `Default` for plain shells,
     /// receivers, and other non-agent terminals.
     pub agent_model: crate::agent::ToolModel,
+    /// For `Build` agent panes, the reasoning effort this PTY's CLI was launched
+    /// with (`claude --effort <level>`; Claude only, see [`crate::agent::Effort`]).
+    /// `Default` for plain shells, receivers, and other non-agent terminals, and
+    /// for tools that take no effort flag.
+    pub agent_effort: crate::agent::Effort,
+    /// For `Build` agent panes, the base directory the CLI was started in,
+    /// relative to the session's project root (`None` = the root). Carried so a
+    /// stop/restart or model switch relaunches in the same place, and persisted.
+    pub agent_base_dir: Option<std::path::PathBuf>,
+    /// When this PTY was spawned — the agent's age, for the "clean up idle
+    /// agents" dialog's "oldest first" ordering.
+    pub started_at:  std::time::Instant,
+    /// When this PTY last produced output — a proxy for "last used". Bumped in
+    /// [`Self::process`] on every chunk; the cleanup dialog surfaces the panes
+    /// idle the longest so the user can reclaim their CLI processes.
+    pub last_active: std::time::Instant,
     /// True when this pane really is running `agent_tool`'s CLI, rather than
     /// the install-guidance shell it falls back to when the binary is missing
     /// (see `crate::session::spawn_agent_pane`). A model switch can only be
@@ -315,17 +331,29 @@ impl TerminalPane {
             pixel_height: 0,
         })?;
 
-        let mut cmd = CommandBuilder::new(command);
+        // The child's extra environment, collected once: the platform baseline
+        // (TERM/COLORTERM on unix, so children launched from a desktop entry
+        // still emit colour; nothing on Windows) plus any caller-supplied vars
+        // (e.g. SSHPASS for a receiver session). Applied below via `.env()` for
+        // the native path; inside a Flatpak these are folded into
+        // `flatpak-spawn --env=` by `host_env`, because a plain `.env()` on the
+        // flatpak-spawn process would not reach the host child.
+        let mut child_env: Vec<(String, String)> = crate::port::shell::terminal_env();
+        child_env.extend(envs.iter().cloned());
+
+        // Route the child through `flatpak-spawn --host` when frms runs inside a
+        // Flatpak sandbox (a no-op native passthrough otherwise), so the PTY
+        // drives the host's `claude`/`devin`/shell rather than a binary that
+        // isn't on the sandbox PATH.
+        let (prog, lead) = crate::port::spawn::host_env(command, &child_env);
+        let mut cmd = CommandBuilder::new(prog);
+        for a in &lead {
+            cmd.arg(a);
+        }
         for arg in args {
             cmd.arg(arg);
         }
-        // CommandBuilder inherits the parent env verbatim. Layer on the
-        // platform's baseline terminal env (TERM/COLORTERM on unix, so children
-        // launched from a desktop entry still emit colour; nothing on Windows).
-        for (k, v) in crate::port::shell::terminal_env() {
-            cmd.env(k, v);
-        }
-        for (k, v) in envs {
+        for (k, v) in &child_env {
             cmd.env(k, v);
         }
         if let Some(dir) = working_dir {
@@ -356,6 +384,10 @@ impl TerminalPane {
             reader:    Arc::new(Mutex::new(reader)),
             agent_tool:  crate::agent::AiTool::default(),
             agent_model: crate::agent::ToolModel::default(),
+            agent_effort: crate::agent::Effort::default(),
+            agent_base_dir: None,
+            started_at:  std::time::Instant::now(),
+            last_active: std::time::Instant::now(),
             agent_cli_ready: false,
         })
     }
@@ -518,10 +550,23 @@ impl TerminalPane {
     /// Feed raw PTY output bytes through the VT100 parser into the grid.
     /// Called from `app::update()` on `Message::TerminalData`.
     pub fn process(&mut self, bytes: &[u8]) {
+        // Any PTY output counts as activity — it's what distinguishes a working
+        // or recently-touched agent from one that's been idle for an hour.
+        self.last_active = std::time::Instant::now();
         let mut grid = self.grid.lock().unwrap();
         for &b in bytes {
             self.parser.advance(&mut *grid, b);
         }
+    }
+
+    /// How long since this pane last produced output — its idle time.
+    pub fn idle(&self) -> std::time::Duration {
+        self.last_active.elapsed()
+    }
+
+    /// How long since this pane's CLI was spawned — its age.
+    pub fn age(&self) -> std::time::Duration {
+        self.started_at.elapsed()
     }
 
     /// Write raw bytes to the PTY (keyboard input).

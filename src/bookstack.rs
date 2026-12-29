@@ -642,7 +642,9 @@ fn request(cfg: &Config, method: &str, path: &str, body: Option<&Value>) -> Resu
 fn base_curl(cfg: &Config, method: &str, path: &str) -> Command {
     let url  = format!("{}/api/{}", cfg.base_url.trim_end_matches('/'), path);
     let auth = format!("Authorization: Token {}:{}", cfg.token_id, cfg.token_secret);
-    let mut cmd = Command::new("curl");
+    let (prog, lead) = crate::port::spawn::host("curl");
+    let mut cmd = Command::new(&prog);
+    cmd.args(&lead);
     cmd.args([
         "-sS",                    // quiet, but still print transport errors
         "-w", "\n%{http_code}",   // status code on a final line

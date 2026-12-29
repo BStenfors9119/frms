@@ -1,5 +1,7 @@
 # Rust build artifacts
 /target/
+/pwa/target/
+/pwa/dist/
 
 # JetBrains IDE
 /.idea/
@@ -13,3 +15,5 @@
 # Packaging working dir — build cache (_package/target), staged deb tree,
 # keyring, and the deploy.sh apt-repo sftp credential. Nothing here is source.
 /_package/
+
+.claude/

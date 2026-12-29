@@ -217,13 +217,21 @@ pub fn note_category(folder: Color, collapsed: bool)
     }
 }
 
-/// A note row in the Notes list — a shade of the theme's primary, kept light so
-/// it reads as content sitting inside the folder rather than another folder;
-/// the selected note goes brighter still so it's the lightest row on screen.
-pub fn note_item(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style + Copy {
+/// A note row in the Notes list — a shade kept light so it reads as content
+/// sitting inside the folder rather than another folder; the selected note goes
+/// brighter still so it's the lightest row on screen. `base` is the whole
+/// button's color before that lightening: the caller resolves it per note from
+/// the user's Profile pick for this note's scope (pinned vs global), falling
+/// back to a theme shade — so the button color, not just a glyph, tells the
+/// scope apart, in whatever color the user chose. `None` keeps the theme's
+/// primary (used where there is no such divide, e.g. the docs list).
+pub fn note_item(selected: bool, base: Option<Color>)
+    -> impl Fn(&Theme, button::Status) -> button::Style + Copy
+{
     move |theme, status| {
         let tint = if selected { NOTE_TINT.1 } else { NOTE_TINT.0 };
-        glass_style(mix_white(theme.extended_palette().primary.base.color, tint), status)
+        let base = base.unwrap_or_else(|| theme.extended_palette().primary.base.color);
+        glass_style(mix_white(base, tint), status)
     }
 }
 
@@ -314,6 +322,22 @@ pub fn toggle(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Styl
     }
 }
 
+/// A section button's look while an AI spec draft is streaming: `fill` 0 → the
+/// inactive (pending) color, 1 → the active (written) color, with values in
+/// between giving the current section its pulse. Reuses the same glass look as
+/// [`toggle`] so the grid doesn't change shape when drafting starts.
+pub fn draft_progress(fill: f32) -> impl Fn(&Theme, button::Status) -> button::Style + Copy {
+    move |theme, status| {
+        let palette = theme.extended_palette();
+        let base = mix(
+            palette.secondary.base.color,
+            palette.primary.base.color,
+            fill.clamp(0.0, 1.0),
+        );
+        glass_style(base, status)
+    }
+}
+
 /// Tab-style button driven by an explicit primary/secondary/tertiary triple
 /// (used by the session tab bar so the active tab clearly stands out).
 ///
@@ -349,6 +373,68 @@ pub fn agent_tab(band: Color, selected: bool)
             return glass_active(palette.primary.base.color, band, status);
         }
         glass_style(palette.secondary.base.color, status)
+    }
+}
+
+/// The tab currently being dragged to reorder. The other tabs have already
+/// slid aside to make room — the reorder happens live on each hover — so this
+/// ghost marks the slot the tab will drop into: a translucent fill inside a
+/// bright accent outline with a soft glow. (iced 0.13's `Border` carries only
+/// color/width/radius — no dash style — so a literal dotted outline isn't
+/// available without dropping to a canvas; the glow reads as "lands here".)
+pub fn drag_ghost(accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style + Copy {
+    move |_theme, _status| button::Style {
+        background: Some(Background::Color(with_alpha(accent, 0.14))),
+        text_color: contrast_text(mix_black(accent, 0.30)),
+        border: Border { color: accent, width: 2.0, radius: RADIUS.into() },
+        shadow: Shadow {
+            color:       with_alpha(accent, 0.55),
+            offset:      Vector::new(0.0, 0.0),
+            blur_radius: 8.0,
+        },
+    }
+}
+
+/// How a tab's move-highlight looks at this instant, assembled from the user's
+/// Profile settings and the flash's own pulse. `intensity` already folds in the
+/// brightness pref (and the pulse), `width` is the flair/glow-size pref, and
+/// `color` is the resolved flash colour. Passed to [`flash_tab`] and the
+/// caller's glow ring so both read from one source.
+#[derive(Clone, Copy)]
+pub struct FlashStyle {
+    pub intensity: f32,
+    pub width:     f32,
+    pub color:     Color,
+}
+
+/// A tab mid-flash right after a keyboard move: the whole tab floods with a
+/// saturated accent fill, a bright rim, and a soft glow, so a tab that jumped
+/// to a new slot is easy to catch. `style.intensity` (already brightness- and
+/// pulse-scaled) drives the fill's strength; `style.width` sizes the glow.
+/// Called only while the intensity is above a small threshold; the caller swaps
+/// back to the normal tab style once the flash has decayed.
+pub fn flash_tab(style: FlashStyle) -> impl Fn(&Theme, button::Status) -> button::Style + Copy {
+    move |_theme, _status| {
+        let k = style.intensity.clamp(0.0, 1.0);
+        // A vivid, slightly deepened accent so light-on-dark text stays legible.
+        let fill = mix_black(style.color, 0.15);
+        let rim  = lighten(style.color, 0.35);
+        button::Style {
+            // Scales from a gentle tint up to a solid block of colour, so the
+            // user's brightness pref really is the knob between calm and loud.
+            background: Some(Background::Color(with_alpha(fill, 0.25 + 0.55 * k))),
+            text_color: contrast_text(fill),
+            border: Border {
+                color:  with_alpha(rim, 0.5 + 0.5 * k),
+                width:  1.5 + 2.5 * k,
+                radius: RADIUS.into(),
+            },
+            shadow: Shadow {
+                color:       with_alpha(style.color, 0.85 * k),
+                offset:      Vector::new(0.0, 0.0),
+                blur_radius: 6.0 + 30.0 * style.width.clamp(0.0, 1.0) * k,
+            },
+        }
     }
 }
 

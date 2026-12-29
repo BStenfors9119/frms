@@ -1,0 +1,29 @@
+# frms.repo — SodaPop Systems DNF repo for the frms IDE.
+#
+# Install on a Fedora / Fedora-COSMIC machine:
+#     sudo cp frms.repo /etc/yum.repos.d/frms.repo
+#     sudo dnf makecache
+#     sudo dnf install frms        # or find "frms" in GNOME Software / COSMIC Store
+#
+# optional_metadata_types=appstream is what makes frms show up in software
+# centres: dnf5's default (comps,updateinfo) does NOT pull the repo's AppStream
+# catalog, so without this the package installs from the CLI but never appears
+# in the store UI.
+#
+# gpgcheck=0 because the RPMs are not GPG-signed yet. Sign them (rpmsign with
+# the SodaPop key, fpr FEB3 9634 DA6F C2F6 A797 6B56 C31F 3FFF 06A0 04EB),
+# publish the public key, then flip gpgcheck=1 and add gpgkey=.
+#
+# baseurl is the public HTTPS host, fronted by pfSense HAProxy
+# (dnf.sodapopsystems.com -> 10.24.3.11) -> Fraiser nginx repo (10.24.3.9:8090).
+# For a VPN/LAN-only box you can instead point straight at http://10.24.3.9:8090/frms.
+# Raise gpgcheck to 1 and add gpgkey= once the RPMs are signed.
+
+[frms]
+name=SodaPop Systems — frms
+baseurl=https://dnf.sodapopsystems.com/frms
+enabled=1
+gpgcheck=0
+repo_gpgcheck=0
+metadata_expire=1h
+optional_metadata_types=appstream

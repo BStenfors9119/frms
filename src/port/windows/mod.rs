@@ -12,6 +12,7 @@ mod fs;
 mod notify;
 mod proc;
 mod shell;
+mod startup;
 mod transfer;
 mod window;
 

@@ -105,15 +105,19 @@ impl ProxySpec {
     /// Reject a spec that can't produce a working proxy before we spawn
     /// anything, so the panel shows a precise message instead of the child's.
     fn validate(&self) -> Result<(), String> {
-        if self.instance.trim().is_empty() {
+        let name = self.instance.trim();
+        if name.is_empty() {
             return Err(String::from(
                 "Instance connection name is required (project:region:instance).",
             ));
         }
-        if self.instance.matches(':').count() != 2 {
+        // Three non-empty segments. A partially filled form — only the project
+        // typed, say — joins to "proj::": two colons but not a usable name, so
+        // a bare colon count would wave it through.
+        let parts: Vec<&str> = name.split(':').collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.trim().is_empty()) {
             return Err(format!(
-                "\"{}\" is not an instance connection name — expected project:region:instance.",
-                self.instance.trim()
+                "\"{name}\" is not a complete instance connection name — expected project:region:instance.",
             ));
         }
         let creds = self.credentials.trim();
@@ -208,6 +212,20 @@ pub fn setup_command() -> String {
     String::from(PACKAGED)
 }
 
+/// Read the `project_id` out of a GCP service-account key file.
+///
+/// Returns `None` when the file can't be read, isn't JSON, or has no non-empty
+/// `project_id`. This is the one segment of the instance connection name the
+/// key actually carries — the region and instance name are not properties of
+/// the credential — so it only prefills the Project field when the user picks
+/// their `auth.json`, and never fills the name outright.
+pub fn project_id_from_key(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let project = value.get("project_id")?.as_str()?.trim();
+    (!project.is_empty()).then(|| project.to_string())
+}
+
 /// Expand a leading `~` against the user's home directory. Paths are typed by
 /// hand in the panel, so `~/dev/tsr-back-end/auth.json` has to work.
 fn expand_home(raw: &str) -> PathBuf {
@@ -282,8 +300,10 @@ pub async fn start(spec: ProxySpec) -> Result<Proxy, String> {
     spec.validate()?;
     let (program, args) = spec.command_parts()?;
 
-    let mut cmd = Command::new(&program);
-    cmd.args(&args)
+    let (prog, lead) = crate::port::spawn::host(&program.to_string_lossy());
+    let mut cmd = Command::new(&prog);
+    cmd.args(&lead)
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -293,18 +313,21 @@ pub async fn start(spec: ProxySpec) -> Result<Proxy, String> {
         .map_err(|e| format!("Could not start {}: {e}", program.to_string_lossy()))?;
     let pid = child.id();
 
-    // The proxy logs everything — including the readiness line — to stderr.
-    let stderr = child.stderr.take();
     let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
-    if let Some(stderr) = stderr {
+    // v2 of the proxy writes its operational logs — the readiness line among
+    // them — to *stdout*, keeping stderr for the one terminal-error message.
+    // So we tail both streams: either can carry the ready marker, and both
+    // belong in the status/error text. A blocking line reader (rather than
+    // tokio::process) keeps the child a plain `std::process::Child`, killable
+    // from `shutdown()` with no runtime in scope — the shape the PTY panes use.
+    let spawn_reader = |stream: Option<Box<dyn std::io::Read + Send>>| {
+        let Some(stream) = stream else { return; };
         let log = Arc::clone(&log);
-        // A blocking line reader rather than tokio::process so the child handle
-        // stays a plain `std::process::Child`, killable from `shutdown()` with
-        // no runtime in scope — the same shape the PTY panes use.
+        let tx  = tx.clone();
         tokio::task::spawn_blocking(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
                 if let Ok(mut log) = log.lock() {
                     log.push(line.clone());
                     if log.len() > MAX_LOG_LINES {
@@ -313,11 +336,16 @@ pub async fn start(spec: ProxySpec) -> Result<Proxy, String> {
                     }
                 }
                 // Send failures just mean the starter has moved on; keep
-                // draining so the pipe never fills and blocks the child.
+                // draining so neither pipe fills and blocks the child.
                 let _ = tx.send(line);
             }
         });
-    }
+    };
+    spawn_reader(child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
+    spawn_reader(child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
+    // Drop our own sender so `rx` closes once both readers reach EOF — i.e.
+    // once the child has exited — instead of hanging the wait forever.
+    drop(tx);
 
     let proxy = Proxy {
         spec,
@@ -427,6 +455,33 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_a_partially_filled_instance_name() {
+        // Project only, as three boxes with two empty would join to.
+        let mut s = spec();
+        s.instance = String::from("proj::");
+        assert!(s.validate().unwrap_err().contains("complete instance connection name"));
+    }
+
+    #[test]
+    fn project_id_is_read_from_a_service_account_key() {
+        let dir = std::env::temp_dir();
+
+        let key = dir.join("frms-test-auth.json");
+        std::fs::write(&key, br#"{"type":"service_account","project_id":"my-proj-123"}"#).unwrap();
+        assert_eq!(project_id_from_key(&key).as_deref(), Some("my-proj-123"));
+        let _ = std::fs::remove_file(&key);
+
+        // A file that isn't a key — or isn't JSON at all — yields nothing, not
+        // a panic, so a wrong pick just leaves the field blank.
+        let bad = dir.join("frms-test-not-a-key.json");
+        std::fs::write(&bad, b"not json").unwrap();
+        assert_eq!(project_id_from_key(&bad), None);
+        let _ = std::fs::remove_file(&bad);
+
+        assert_eq!(project_id_from_key(&dir.join("frms-test-absent.json")), None);
+    }
+
+    #[test]
     fn validate_rejects_a_missing_credentials_file() {
         let mut s = spec();
         s.credentials = String::from("/nope/definitely/not/here/auth.json");
@@ -453,16 +508,19 @@ mod tests {
 
     // ── the spawn/readiness plumbing, against a stand-in for the real proxy ──
 
-    /// Write an executable shell script that prints `stderr_lines` to stderr,
-    /// then either lingers or exits. Stands in for `cloud-sql-proxy` so the
-    /// start path can be exercised without Google credentials.
+    /// Write an executable shell script that prints `lines` to stdout (when
+    /// `to_stdout`) or stderr, then either lingers or exits. Stands in for
+    /// `cloud-sql-proxy` so the start path can be exercised without Google
+    /// credentials. The real v2 proxy prints its readiness line to stdout and a
+    /// terminal error to stderr, so both streams have to be covered.
     #[cfg(unix)]
-    fn fake_proxy(name: &str, stderr_lines: &[&str], linger: bool) -> std::path::PathBuf {
+    fn fake_proxy(name: &str, lines: &[&str], to_stdout: bool, linger: bool) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!("frms-fake-proxy-{name}"));
-        let echoes: String = stderr_lines
+        let redirect = if to_stdout { "" } else { " >&2" };
+        let echoes: String = lines
             .iter()
-            .map(|l| format!("echo '{l}' >&2\n"))
+            .map(|l| format!("echo '{l}'{redirect}\n"))
             .collect();
         let tail = if linger { "sleep 20\n" } else { "exit 1\n" };
         std::fs::write(&path, format!("#!/bin/sh\n{echoes}{tail}")).unwrap();
@@ -491,7 +549,8 @@ mod tests {
                 "Authorizing with the credentials file",
                 "The proxy has started successfully and is ready for new connections!",
             ],
-            true,
+            true,  // readiness line on stdout, as v2 emits it
+            true,  // linger, so the proxy is still alive when start() returns
         );
         let mut s = spec();
         s.binary = bin.to_string_lossy().into_owned();
@@ -508,7 +567,12 @@ mod tests {
     #[test]
     fn start_fails_with_the_proxy_own_words_when_it_exits_early() {
         let rt  = runtime();
-        let bin = fake_proxy("early-exit", &["failed to connect to instance: permission denied"], false);
+        let bin = fake_proxy(
+            "early-exit",
+            &["failed to connect to instance: permission denied"],
+            false, // terminal error on stderr
+            false, // exit immediately
+        );
         let mut s = spec();
         s.binary = bin.to_string_lossy().into_owned();
 

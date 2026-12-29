@@ -1,0 +1,5 @@
+# Trunk builds the WebAssembly app from index.html into dist/. Build-time only —
+# not shipped in the running container or to the phone.
+[build]
+target = "index.html"
+dist = "dist"

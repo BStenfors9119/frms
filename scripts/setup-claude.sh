@@ -47,9 +47,78 @@ install_pkgs() {
     esac
 }
 
+# ── user-local install (no root, no reboot) ───────────────────────────────
+# Used when frms requests it via FRMS_USER_LOCAL=1 — the in-app "Yes, Install
+# Claude Code" button. On an atomic/immutable host (e.g. Fedora Silverblue +
+# COSMIC) layering Node via rpm-ostree would need a reboot; instead everything
+# lands under ~/.frms, with thin symlinks in ~/.local/bin (already on PATH) so
+# both frms and the user's own shells find node + claude. Nothing touches the
+# system: no root, no package manager, no reboot. Works on any Linux, so the
+# in-app installer uses it everywhere.
+NODE_SERIES="${FRMS_NODE_SERIES:-v22.x}"   # Node LTS series to fetch
+FRMS_HOME="$HOME/.frms"
+FRMS_NODE_DIR="$FRMS_HOME/node"
+FRMS_NPM_PREFIX="$FRMS_HOME/npm"
+LOCAL_BIN="$HOME/.local/bin"
+
+node_tarball_arch() {
+    case "$(uname -m)" in
+        x86_64)        echo x64 ;;
+        aarch64|arm64) echo arm64 ;;
+        *)             echo "" ;;
+    esac
+}
+
+ensure_user_local_node() {
+    [ -x "$FRMS_NODE_DIR/bin/node" ] && return 0
+    local arch base tarball
+    arch="$(node_tarball_arch)"
+    [ -n "$arch" ] || { echo "unsupported CPU arch $(uname -m) for a user-local Node install" >&2; return 1; }
+    base="https://nodejs.org/dist/latest-$NODE_SERIES"
+    echo "Fetching Node.js ($NODE_SERIES, linux-$arch) into $FRMS_NODE_DIR …"
+    tarball="$(curl -fsSL "$base/" | grep -oE "node-v[0-9.]+-linux-$arch\.tar\.xz" | head -1)"
+    [ -n "$tarball" ] || { echo "couldn't find a Node.js download at $base/" >&2; return 1; }
+    mkdir -p "$FRMS_NODE_DIR"
+    curl -fL "$base/$tarball" -o "$FRMS_HOME/$tarball" || { echo "Node.js download failed" >&2; return 1; }
+    tar -xJf "$FRMS_HOME/$tarball" -C "$FRMS_NODE_DIR" --strip-components=1
+    rm -f "$FRMS_HOME/$tarball"
+}
+
+user_local_setup() {
+    mkdir -p "$FRMS_HOME" "$LOCAL_BIN"
+    if command -v claude &>/dev/null && [ -x "$LOCAL_BIN/claude" ]; then
+        echo "Claude Code is already installed ($(command -v claude)). ✓"
+        return 0
+    fi
+    ensure_user_local_node || return 1
+    export PATH="$FRMS_NODE_DIR/bin:$PATH"
+    echo "Installing Claude Code into $FRMS_NPM_PREFIX (no root needed) …"
+    "$FRMS_NODE_DIR/bin/npm" install -g --prefix "$FRMS_NPM_PREFIX" "$CLAUDE_PKG" \
+        || { echo "npm install of Claude Code failed" >&2; return 1; }
+    # Thin symlinks in ~/.local/bin (on the default PATH) so frms' host probe and
+    # the user's shells resolve node + claude without any PATH edits.
+    ln -sf "$FRMS_NODE_DIR/bin/node"     "$LOCAL_BIN/node"
+    ln -sf "$FRMS_NODE_DIR/bin/npm"      "$LOCAL_BIN/npm"
+    ln -sf "$FRMS_NODE_DIR/bin/npx"      "$LOCAL_BIN/npx"
+    ln -sf "$FRMS_NPM_PREFIX/bin/claude" "$LOCAL_BIN/claude"
+    if [ -x "$LOCAL_BIN/claude" ]; then
+        echo "Claude Code installed ($LOCAL_BIN/claude). ✓"
+        case ":$PATH:" in
+            *":$LOCAL_BIN:"*) : ;;
+            *) echo "Note: add $LOCAL_BIN to your PATH to run 'claude' directly from a terminal." ;;
+        esac
+    else
+        echo "⚠ Claude Code did not land in $LOCAL_BIN — see the output above." >&2
+        return 1
+    fi
+}
+
 echo "── Claude Code setup ────────────────────────────────────────────────"
 
-if command -v claude &>/dev/null; then
+if [ "${FRMS_USER_LOCAL:-}" = 1 ]; then
+    # frms in-app installer: user-local, no root, no reboot.
+    user_local_setup || exit 1
+elif command -v claude &>/dev/null; then
     echo "Claude Code is already installed ($(command -v claude)). ✓"
 else
     mgr="$(detect_pkg_manager)"

@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>frms</title>
+    <meta name="theme-color" content="#0f1115" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="icon" href="/icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+
+    <!-- The app half of the crate → WebAssembly. -->
+    <link
+      data-trunk
+      rel="rust"
+      data-bin="app"
+      data-cargo-no-default-features
+      data-cargo-features="app"
+    />
+    <!-- Styles (object-owned). -->
+    <link data-trunk rel="css" href="src/shared/theme.css" />
+    <link data-trunk rel="css" href="src/user/user.css" />
+    <!-- Static PWA assets copied into dist/ at build time. -->
+    <link data-trunk rel="copy-file" href="public/manifest.json" />
+    <link data-trunk rel="copy-file" href="public/service-worker.js" />
+    <link data-trunk rel="copy-dir" href="public/icons" />
+  </head>
+  <body></body>
+</html>

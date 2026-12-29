@@ -1,0 +1,61 @@
+/* shared/theme.css — colours, spacing and the base widgets three or more
+   objects use. Object screens style their own `.object-*` classes on top. */
+
+:root {
+  --bg: #0f1115;
+  --surface: #171a21;
+  --surface-2: #1f242d;
+  --border: #2a2f3a;
+  --text: #e8eaed;
+  --muted: #9aa3b2;
+  --primary: #6ea8fe;
+  --danger: #f0607a;
+  --radius: 14px;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.app-splash {
+  display: grid; place-items: center; height: 100vh;
+  color: var(--muted); font-size: 28px; letter-spacing: 0.3em;
+}
+
+.app-shell { display: flex; flex-direction: column; height: 100vh; max-width: 480px; margin: 0 auto; }
+.app-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 16px 18px; border-bottom: 1px solid var(--border);
+}
+.app-title { font-weight: 700; letter-spacing: 0.18em; font-size: 16px; }
+.app-signout { background: none; border: none; color: var(--muted); font-size: 13px; padding: 6px; }
+.app-main { flex: 1; overflow: auto; padding: 18px; }
+.app-greeting { color: var(--muted); margin: 0 0 16px; font-size: 14px; }
+.app-empty {
+  border: 1px dashed var(--border); border-radius: var(--radius);
+  padding: 44px 20px; text-align: center; background: var(--surface);
+}
+.app-empty-title { margin: 0 0 6px; font-weight: 600; }
+.app-empty-sub { margin: 0; color: var(--muted); font-size: 13px; }
+
+.nav {
+  display: grid; grid-template-columns: repeat(6, 1fr);
+  border-top: 1px solid var(--border); background: var(--surface);
+  padding: 8px 4px calc(8px + env(safe-area-inset-bottom));
+}
+.nav-btn {
+  display: flex; flex-direction: column; align-items: center; gap: 5px;
+  background: none; border: none; color: var(--muted); font-size: 10px; padding: 6px 0;
+}
+.nav-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: 0.5; }
+.nav-active { color: var(--primary); }
+.nav-active .nav-dot { opacity: 1; }
+
+.btn { border: none; border-radius: 12px; padding: 12px 16px; font-size: 15px; font-weight: 600; width: 100%; }
+.btn-primary { background: var(--primary); color: #0b1020; }
+.btn-primary:disabled { opacity: 0.6; }

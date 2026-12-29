@@ -33,7 +33,9 @@ pub async fn copy(
     let dest = format!("{user}@{host}:/home/{user}/");
     let spec = crate::port::transfer::scp_command(&host, &user, &password, port, &files, &dest)?;
 
-    let mut cmd = tokio::process::Command::new(&spec.program);
+    let (prog, lead) = crate::port::spawn::host_env(&spec.program, &spec.envs);
+    let mut cmd = tokio::process::Command::new(&prog);
+    cmd.args(&lead);
     cmd.args(&spec.args);
     for (k, v) in &spec.envs {
         cmd.env(k, v);

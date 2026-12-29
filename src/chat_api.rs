@@ -154,6 +154,7 @@ impl std::fmt::Display for ChatAccess {
 pub fn stream_completion<M, D, A, E>(
     id:          TerminalId,
     model:       &'static str,
+    effort:      Option<&'static str>,
     prompt:      String,
     resume:      Option<String>,
     cwd:         Option<PathBuf>,
@@ -170,7 +171,7 @@ where
 {
     iced::stream::channel(256, move |mut output| async move {
         let result = run(
-            id, model, prompt, resume, cwd, access,
+            id, model, effort, prompt, resume, cwd, access,
             &on_delta, &on_activity, &mut output,
         ).await;
         let _ = output.send(on_end(id, result)).await;
@@ -180,6 +181,7 @@ where
 async fn run<M, D, A>(
     id:          TerminalId,
     model:       &str,
+    effort:      Option<&str>,
     prompt:      String,
     resume:      Option<String>,
     cwd:         Option<PathBuf>,
@@ -192,7 +194,9 @@ where
     D: Fn(TerminalId, String) -> M,
     A: Fn(TerminalId, String) -> M,
 {
-    let mut cmd = Command::new("claude");
+    let (prog, lead) = crate::port::spawn::host("claude");
+    let mut cmd = Command::new(&prog);
+    cmd.args(&lead);
     cmd.arg("-p")
         .arg("--model").arg(model)
         .arg("--output-format").arg("stream-json")
@@ -203,6 +207,10 @@ where
         // approval prompt no one can answer.
         .arg("--tools").arg(access.tools())
         .arg("--permission-mode").arg(access.permission_mode());
+    // Reasoning effort, when the pane is set to something other than Default.
+    if let Some(level) = effort {
+        cmd.arg("--effort").arg(level);
+    }
     if let Some(session) = &resume {
         cmd.arg("--resume").arg(session);
     }

@@ -55,6 +55,10 @@ pub struct PersistedSession {
     pub url_input:    Option<String>,
     pub browser_url:  Option<String>,
     pub open_file:    Option<PathBuf>,
+    /// Where the file browser was last pointed in this session, so each project
+    /// reopens where the user left off rather than at its root. `None` when the
+    /// file predates this field (restore then falls back to `working_dir`).
+    pub browser_dir:  Option<PathBuf>,
     pub center_tab:   PersistedCenterTab,
     /// Number of Claude terminals to recreate on launch (at least 1).
     pub claude_count: usize,
@@ -77,6 +81,15 @@ pub struct PersistedSession {
     /// restore then uses each tool's default. (Old files stored Claude tokens
     /// here, which still resolve since `CLAUDE_MODELS` shares those tokens.)
     pub claude_models: Vec<String>,
+    /// Per-tab reasoning-effort *token* (`"default"`, `"low"`, … `"max"`),
+    /// indexed positionally. Claude-only; a pane on another tool records
+    /// `"default"`. Empty when the file predates this field — restore then
+    /// leaves every tab on the CLI's own default effort.
+    pub claude_efforts: Vec<String>,
+    /// Per-tab base directory, *relative to `working_dir`*, indexed
+    /// positionally; `""` is the project root. Empty when the file predates
+    /// this field — restore then runs every tab at the root, as before.
+    pub claude_dirs: Vec<String>,
     /// The session's *pinned* Terminals-plugin shell terminals. Each is
     /// respawned as a fresh shell on the next launch — rooted in its saved
     /// `cwd` if still valid, else `working_dir`. Unpinned plugin terminals are
@@ -258,6 +271,7 @@ impl PersistedState {
             "url_input":    s.url_input,
             "browser_url":  s.browser_url,
             "open_file":    s.open_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "browser_dir":  s.browser_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "center_tab":   center_tab_to_value(s.center_tab),
             "claude_count": s.claude_count.max(1),
             "claude_names": s.claude_names.iter()
@@ -271,6 +285,12 @@ impl PersistedState {
                 .collect::<Vec<_>>(),
             "claude_models": s.claude_models.iter()
                 .map(|m| Value::String(m.clone()))
+                .collect::<Vec<_>>(),
+            "claude_efforts": s.claude_efforts.iter()
+                .map(|e| Value::String(e.clone()))
+                .collect::<Vec<_>>(),
+            "claude_dirs": s.claude_dirs.iter()
+                .map(|d| Value::String(d.clone()))
                 .collect::<Vec<_>>(),
             "plugin_terminals": s.plugin_terminals.iter()
                 .map(|t| json!({
@@ -324,6 +344,14 @@ fn parse_session(v: &Value) -> Option<PersistedSession> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.is_file());
+    // Only restore the saved browse location if it still exists — a deleted or
+    // moved folder falls back to the project root (handled on the app side by
+    // leaving this `None`).
+    let browser_dir = v.get("browser_dir")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
     let center_tab  = v.get("center_tab")
         .and_then(center_tab_from_value)
         .unwrap_or(PersistedCenterTab::Editor);
@@ -354,6 +382,21 @@ fn parse_session(v: &Value) -> Option<PersistedSession> {
         .and_then(Value::as_array)
         .map(|arr| arr.iter()
             .map(|m| m.as_str().unwrap_or("default").to_string())
+            .collect())
+        .unwrap_or_default();
+    // Effort tokens, resolved to `Effort` on restore. Absent in older files,
+    // which come back on the CLI's own default effort (token `"default"`).
+    let claude_efforts = v.get("claude_efforts")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter()
+            .map(|e| e.as_str().unwrap_or("default").to_string())
+            .collect())
+        .unwrap_or_default();
+    // Per-tab base dirs (relative; "" = project root). Absent in older files.
+    let claude_dirs = v.get("claude_dirs")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter()
+            .map(|d| d.as_str().unwrap_or_default().to_string())
             .collect())
         .unwrap_or_default();
     // Accept both the old shape (array of name strings) and the new one
@@ -396,10 +439,12 @@ fn parse_session(v: &Value) -> Option<PersistedSession> {
 
     Some(PersistedSession {
         id, kind, name, working_dir,
-        url_input, browser_url, open_file, center_tab, claude_count, claude_names,
+        url_input, browser_url, open_file, browser_dir, center_tab, claude_count, claude_names,
         claude_kinds,
         claude_tools,
         claude_models,
+        claude_efforts,
+        claude_dirs,
         plugin_terminals,
         pinned,
         file_browser_collapsed,
@@ -439,6 +484,29 @@ mod tests {
         assert_eq!(ps.claude_models, vec!["opus-4-8".to_string(), "swe-1-6".to_string()]);
         // Each token resolves against its own tab's tool.
         assert!(AiTool::Windsurf.model_by_token(&ps.claude_models[1]).is_some());
+    }
+
+    #[test]
+    fn effort_tokens_round_trip_and_default_when_absent() {
+        // New file: efforts are kept verbatim, one per tab.
+        let v = session_json(json!({
+            "claude_count":   2,
+            "claude_kinds":   ["build", "chat"],
+            "claude_efforts": ["high", "default"],
+        }));
+        let ps = parse_session(&v).expect("session parses");
+        assert_eq!(ps.claude_efforts, vec!["high".to_string(), "default".to_string()]);
+        assert_eq!(crate::agent::Effort::from_str(&ps.claude_efforts[0]),
+                   Some(crate::agent::Effort::High));
+
+        // Old file: no `claude_efforts` → empty, so restore leaves tabs on the
+        // CLI's own default effort.
+        let old = session_json(json!({
+            "claude_count": 1,
+            "claude_kinds": ["build"],
+        }));
+        let ps = parse_session(&old).expect("session parses");
+        assert!(ps.claude_efforts.is_empty());
     }
 
     #[test]

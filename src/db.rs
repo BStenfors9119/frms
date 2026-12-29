@@ -1,9 +1,9 @@
 //! Database backend for the side panel.
 //!
 //! User-facing engines: PostgreSQL, MySQL, MariaDB. MariaDB shares MySQL's
-//! wire protocol, so internally there are still only two backends. The
-//! `DbProvider` enum (Self-hosted / GCP Cloud SQL / AWS RDS) is informational
-//! — managed cloud instances are reached over the same protocols.
+//! wire protocol, so internally there are still only two backends. A managed
+//! GCP instance is reached over the same protocols via the Cloud SQL Auth
+//! Proxy ([`crate::cloud_sql`]) when `DbConfig::use_proxy` is set.
 //!
 //! No TLS yet, so managed cloud instances must allow non-SSL connections.
 
@@ -73,61 +73,64 @@ impl std::fmt::Display for DbEngine {
     }
 }
 
-// ── provider ──────────────────────────────────────────────────────────────────
-
-/// Where the database is hosted. Informational — the wire protocol is
-/// determined by `DbEngine`, not by the provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DbProvider {
-    #[default]
-    SelfHosted,
-    GcpCloudSql,
-    AwsRds,
-}
-
-impl DbProvider {
-    pub const ALL: [DbProvider; 3] =
-        [DbProvider::SelfHosted, DbProvider::GcpCloudSql, DbProvider::AwsRds];
-}
-
-impl std::fmt::Display for DbProvider {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            DbProvider::SelfHosted  => "Self-hosted",
-            DbProvider::GcpCloudSql => "GCP Cloud SQL",
-            DbProvider::AwsRds      => "AWS RDS",
-        })
-    }
-}
-
 // ── connection config ─────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 pub struct DbConfig {
     pub engine:   DbEngine,
-    pub provider: DbProvider,
+    /// Reach the database through the Cloud SQL Auth Proxy rather than dialing
+    /// it directly. When set, the panel shows the proxy form and the three
+    /// `cloud_sql_*` segments identify the instance. The wire connection still
+    /// dials `host:port` — the proxy's loopback listener.
+    pub use_proxy: bool,
     pub host:     String,
     pub port:     u16,
     pub user:     String,
     pub password: String,
     pub database: String,
-    /// GCP instance connection name — `project:region:instance`. Only used
-    /// when `provider` is [`DbProvider::GcpCloudSql`], where it identifies the
-    /// instance for the Cloud SQL Auth Proxy ([`crate::cloud_sql`]). Never part
-    /// of the wire connection itself, which always dials `host:port`.
+    /// The three colon-separated segments of the GCP instance connection name
+    /// `project:region:instance`, held apart so the form can show one box each
+    /// and the colons stay implied. Joined by [`Self::cloud_sql_connection_name`]
+    /// when handed to the Cloud SQL Auth Proxy ([`crate::cloud_sql`]). Only used
+    /// when `use_proxy` is set; never part of the wire connection itself, which
+    /// always dials `host:port`.
+    pub cloud_sql_project:  String,
+    pub cloud_sql_region:   String,
     pub cloud_sql_instance: String,
+}
+
+impl DbConfig {
+    /// The full instance connection name `project:region:instance`, assembled
+    /// from the three segments with the colons added here.
+    ///
+    /// Empty when all three segments are blank, so callers can treat "nothing
+    /// entered" exactly as they did when this was a single field. A partially
+    /// filled name (e.g. only the project typed) joins to something like
+    /// `proj::`, which [`crate::cloud_sql::ProxySpec::validate`] then rejects
+    /// with a message naming what's missing.
+    pub fn cloud_sql_connection_name(&self) -> String {
+        let project  = self.cloud_sql_project.trim();
+        let region   = self.cloud_sql_region.trim();
+        let instance = self.cloud_sql_instance.trim();
+        if project.is_empty() && region.is_empty() && instance.is_empty() {
+            return String::new();
+        }
+        format!("{project}:{region}:{instance}")
+    }
 }
 
 impl Default for DbConfig {
     fn default() -> Self {
         Self {
             engine:   DbEngine::Postgres,
-            provider: DbProvider::SelfHosted,
+            use_proxy: false,
             host:     String::from("localhost"),
             port:     5432,
             user:     String::from("postgres"),
             password: String::new(),
             database: String::from("postgres"),
+            cloud_sql_project:  String::new(),
+            cloud_sql_region:   String::new(),
             cloud_sql_instance: String::new(),
         }
     }

@@ -24,6 +24,21 @@ pub trait Dirs {
     fn cache() -> Option<PathBuf>;
 }
 
+/// One-time process fixups that must run before frms spawns any child process.
+pub trait Startup {
+    /// Guarantee file descriptors 0, 1 and 2 are open.
+    ///
+    /// A GUI process launched from a desktop environment can start with
+    /// stdin/stdout/stderr closed. When such a process later forks+execs a
+    /// child with piped stdio, libstd's internal CLOEXEC error-reporting pipe
+    /// can be assigned fd 0/1/2 and is then clobbered by the child's own
+    /// `dup2` stdio setup — so the write-back fails and the child aborts with
+    /// `fatal runtime error: assertion failed: output.write(&bytes).is_ok()`.
+    /// Occupying 0/1/2 up front (pointing them at the null device) prevents it.
+    /// Idempotent and best-effort: a slot already open is left untouched.
+    fn ensure_std_streams();
+}
+
 /// Spawning shells and locating executables — everything about *how* frms runs
 /// child programs in its PTYs.
 pub trait Shell {
@@ -53,6 +68,12 @@ pub trait Shell {
     /// Whether `cmd` resolves to an executable on `PATH`. Honours `PATHEXT` on
     /// Windows (so `claude` matches `claude.cmd`/`claude.exe`).
     fn on_path(cmd: &str) -> bool;
+
+    /// Drop any cached [`on_path`](Self::on_path) result for `cmd`, so the next
+    /// probe re-checks. Needed after frms installs a tool mid-session (the
+    /// in-app Claude Code installer), since the Flatpak host-PATH probe caches.
+    /// Default is a no-op — only the caching (unix/Flatpak) impl overrides it.
+    fn forget_on_path(_cmd: &str) {}
 }
 
 /// System clipboard access, off the UI thread.

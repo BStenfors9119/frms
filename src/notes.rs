@@ -40,6 +40,35 @@ pub enum NoteViewMode {
     Preview,
 }
 
+/// What kind of note this is. The body is markdown either way — a `Spec` is a
+/// markdown note born from the spec-template dialog and tagged so the list can
+/// badge it. Keeping it a tag (not a separate store) means preview, search,
+/// categories, and BookStack sync all treat the two identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NoteKind {
+    #[default]
+    Markdown,
+    Spec,
+}
+
+impl NoteKind {
+    /// Stable token for persistence.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoteKind::Markdown => "markdown",
+            NoteKind::Spec     => "spec",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "markdown" => Some(NoteKind::Markdown),
+            "spec"     => Some(NoteKind::Spec),
+            _          => None,
+        }
+    }
+}
+
 /// Label shown for notes that haven't been assigned a category.
 pub const UNCATEGORIZED_LABEL: &str = "General";
 
@@ -77,6 +106,10 @@ pub struct Note {
     pub id:    u64,
     pub title: String,
     pub body:  String,
+    /// Note type. `Markdown` for an ordinary note, `Spec` for one created from
+    /// the spec-template dialog. Only affects the list badge and creation flow;
+    /// the body is markdown regardless. See [`NoteKind`].
+    pub kind:  NoteKind,
     /// Project this note is pinned to — the session's working directory.
     /// `None` means global: the note shows up in every project.
     pub project: Option<String>,
@@ -214,6 +247,7 @@ impl NotesState {
             "id":       n.id,
             "title":    n.title,
             "body":     n.body,
+            "kind":     n.kind.as_str(),
             "project":  n.project,
             "category": n.category,
             "bookstack_page_id":   n.bookstack_page_id,
@@ -249,6 +283,7 @@ impl NotesState {
             id,
             title: String::from("Untitled"),
             body:  String::new(),
+            kind:  NoteKind::Markdown,
             project,
             category,
             bookstack_page_id: None,
@@ -259,6 +294,38 @@ impl NotesState {
         self.title_input  = String::from("Untitled");
         self.body_content = text_editor::Content::new();
         self.naming       = true;
+        self.save();
+    }
+
+    /// Create a `Spec` note from the spec-template dialog: a title and a
+    /// pre-assembled markdown body (skeleton or AI draft). Selected and opened
+    /// for editing, pinned to `project` (the active session's working dir), and
+    /// landed in the category the user was working in — same as [`Self::create`].
+    pub fn create_spec(&mut self, title: &str, body: &str, project: Option<String>) {
+        self.flush_buffers();
+
+        let category = self.active_category();
+        let title = if title.trim().is_empty() { "Untitled Spec" } else { title.trim() };
+
+        let id = self.next_id;
+        self.next_id += 1;
+        self.notes.push(Note {
+            id,
+            title: title.to_string(),
+            body:  body.to_string(),
+            kind:  NoteKind::Spec,
+            project,
+            category,
+            bookstack_page_id: None,
+            bookstack_synced_at: None,
+            bookstack_synced_hash: None,
+        });
+        self.selected     = Some(id);
+        self.title_input  = title.to_string();
+        self.body_content = text_editor::Content::with_text(body);
+        // A spec arrives already structured, so drop the user straight into the
+        // body to start filling it rather than into the title field.
+        self.naming       = false;
         self.save();
     }
 
@@ -275,6 +342,7 @@ impl NotesState {
             id,
             title: title.clone(),
             body:  body.to_string(),
+            kind:  NoteKind::Markdown,
             project,
             category: None,
             bookstack_page_id: None,
@@ -745,6 +813,8 @@ impl NotesState {
             id,
             title: p.title.clone(),
             body:  p.body.clone(),
+            // Pulled BookStack pages come in as ordinary markdown notes.
+            kind:  NoteKind::Markdown,
             project: note_project,
             category: category_from_chapter(&p.category),
             bookstack_page_id:     Some(p.page_id),
@@ -879,6 +949,18 @@ mod tests {
     }
 
     #[test]
+    fn create_spec_tags_and_selects_the_note() {
+        let mut s = state_with_body("");
+        s.create_spec("My Spec", "# My Spec\n\n## Overview\n_x_\n", Some("/proj".into()));
+        let n = s.notes.last().expect("a note was created");
+        assert_eq!(n.kind, NoteKind::Spec);
+        assert_eq!(n.title, "My Spec");
+        assert!(n.body.contains("## Overview"));
+        assert_eq!(s.selected, Some(n.id));
+        assert_eq!(s.body_content.text().trim_end(), "# My Spec\n\n## Overview\n_x_");
+    }
+
+    #[test]
     fn bold_wraps_selection() {
         let mut s = state_with_body("hello");
         s.body_content.perform(Action::SelectAll);
@@ -969,8 +1051,8 @@ mod tests {
 
     #[test]
     fn note_visibility_scopes_to_project() {
-        let global = Note { id: 1, title: "g".into(), body: String::new(), project: None, category: None, bookstack_page_id: None, bookstack_synced_at: None, bookstack_synced_hash: None };
-        let pinned = Note { id: 2, title: "p".into(), body: String::new(), project: Some("/a".into()), category: None, bookstack_page_id: None, bookstack_synced_at: None, bookstack_synced_hash: None };
+        let global = Note { id: 1, title: "g".into(), body: String::new(), kind: NoteKind::Markdown, project: None, category: None, bookstack_page_id: None, bookstack_synced_at: None, bookstack_synced_hash: None };
+        let pinned = Note { id: 2, title: "p".into(), body: String::new(), kind: NoteKind::Markdown, project: Some("/a".into()), category: None, bookstack_page_id: None, bookstack_synced_at: None, bookstack_synced_hash: None };
         // Global notes show everywhere; pinned ones only in their project.
         assert!(global.visible_in(Some("/a")));
         assert!(global.visible_in(None));
@@ -984,6 +1066,7 @@ mod tests {
             id,
             title: format!("n{id}"),
             body: String::new(),
+            kind: NoteKind::Markdown,
             project: project.map(String::from),
             category: category.map(String::from),
             bookstack_page_id: None,
@@ -997,6 +1080,7 @@ mod tests {
             id,
             title: title.to_string(),
             body: body.to_string(),
+            kind: NoteKind::Markdown,
             project: None,
             category: None,
             bookstack_page_id: None,
@@ -1365,6 +1449,10 @@ fn read_from_disk() -> Option<(Vec<Note>, Vec<String>, Vec<u64>)> {
                 id:    n.get("id")?.as_u64()?,
                 title: n.get("title")?.as_str()?.to_string(),
                 body:  n.get("body")?.as_str()?.to_string(),
+                // Missing/unknown (pre-kind files) = an ordinary markdown note.
+                kind:  n.get("kind").and_then(|v| v.as_str())
+                    .and_then(NoteKind::from_str)
+                    .unwrap_or_default(),
                 // Missing or null = global note (pre-project files too).
                 project: n.get("project")
                     .and_then(|v| v.as_str())

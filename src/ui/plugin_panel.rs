@@ -2,8 +2,8 @@
 
 use iced::{padding, Alignment, Background, Border, Color, Element, Font, Length, Theme};
 use iced::widget::{
-    button, column, container, mouse_area, pick_list, row, scrollable, stack, text, text_editor,
-    text_input, Column, Space,
+    button, column, container, mouse_area, pick_list, row, scrollable, slider, stack, text,
+    text_editor, text_input, Column, Space,
 };
 
 use crate::agent::AiTool;
@@ -11,7 +11,7 @@ use crate::app::Message;
 use crate::db::TableRef;
 use crate::docs::DocsState;
 use crate::fonts::{ICON_FONT, UI_FONT};
-use crate::notes::{CategoryChoice, Note, NoteFormat, NoteViewMode, NotesState, UNCATEGORIZED_LABEL};
+use crate::notes::{CategoryChoice, Note, NoteFormat, NoteKind, NoteViewMode, NotesState, UNCATEGORIZED_LABEL};
 use crate::plugin_panel::{DockSide, PluginPanel, PluginSlot, PluginTab};
 use crate::prefs::{PickedColor, Prefs};
 use crate::receivers::ReceiversState;
@@ -40,6 +40,149 @@ pub struct ReceiverCtx<'a> {
 pub struct ProfileCtx {
     pub telemetry_enabled:  bool,
     pub color_draft:        Option<(PickedColor, String)>,
+    /// Which Profile sections are expanded. A section not in the set is
+    /// collapsed to just its header, keeping the long tab scannable.
+    pub expanded_sections:  std::collections::HashSet<ProfileSection>,
+    /// The focus-ring index into the open ring-section's [`section_controls`],
+    /// or `None` when the keyboard ring isn't active. Highlights that control.
+    pub focus:              Option<usize>,
+}
+
+/// The collapsible sections of the Profile tab, in display order. Their
+/// expanded/collapsed state lives in [`crate::app::Frms`] and toggles via
+/// [`Message::ProfileSectionToggled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProfileSection {
+    Appearance,
+    MoveHighlight,
+    Notes,
+    Shell,
+    AiTools,
+    BookStack,
+    Shortcuts,
+    Notifications,
+    Privacy,
+}
+
+impl ProfileSection {
+    /// Display order — the accordion order in [`profile_body`], and the order
+    /// the Alt+1…9 jump chords map onto (Alt+1 = the first section). Keep this
+    /// in step with the `collapsible(...)` list in `profile_body`.
+    pub const ORDER: &'static [ProfileSection] = &[
+        ProfileSection::Appearance,
+        ProfileSection::MoveHighlight,
+        ProfileSection::Notes,
+        ProfileSection::Shell,
+        ProfileSection::AiTools,
+        // BookStack omitted while the sync UI is hidden (see `profile_body`);
+        // the variant is kept so the section can be slotted back in.
+        ProfileSection::Shortcuts,
+        ProfileSection::Notifications,
+        ProfileSection::Privacy,
+    ];
+}
+
+/// One keyboard-focusable control in the Profile accordion.
+///
+/// iced 0.13 only makes `text_input`/`text_editor` reachable by `focus_next`,
+/// so the pick_lists, checkboxes, sliders and buttons the Profile is built from
+/// get a hand-rolled focus ring instead: [`section_controls`] is the single
+/// ordered list the ring walks, the view highlights the focused entry, and
+/// `Frms::profile_activate` / `profile_adjust` turn a key press on one back into
+/// the ordinary `Prefs*` message. The BookStack text fields and the read-only
+/// Shortcuts table aren't here — the former uses iced's native text focus, the
+/// latter has nothing to operate. Color pickers are left out too: the HSL popup
+/// is a nested widget the ring can't drive, so it stays mouse-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileControl {
+    // Appearance
+    Theme,
+    Mode,
+    FontSize,
+    TermFont,
+    // Tab move highlight
+    FlashBrightness,
+    FlashWidth,
+    FlashSeconds,
+    // Shell
+    ImmutableSystem,
+    LsFlag(char),
+    // AI tools
+    DefaultTool,
+    FilterInstalled,
+    ChatAccess,
+    Install(AiTool),
+    AddTool,
+    EditTool(AiTool),
+    RemoveTool(AiTool),
+    // Notifications / Privacy
+    Notifications,
+    Telemetry,
+}
+
+/// The focus-ring controls of `section`, in the order they render — the list
+/// Tab/Shift+Tab walks and the focus index points into. Must stay in step with
+/// the widgets `profile_body` builds for that section. Variable-length sections
+/// (Shell's `ls` flags, the per-tool Install buttons) are expanded from the same
+/// sources the view uses, so the two never drift.
+pub fn section_controls(section: ProfileSection, _prefs: &Prefs) -> Vec<ProfileControl> {
+    use ProfileControl as C;
+    match section {
+        ProfileSection::Appearance    => vec![C::Theme, C::Mode, C::FontSize, C::TermFont],
+        ProfileSection::MoveHighlight => vec![C::FlashBrightness, C::FlashWidth, C::FlashSeconds],
+        ProfileSection::Shell => {
+            let mut v = vec![C::ImmutableSystem];
+            v.extend(crate::prefs::LS_FLAGS.iter().map(|(flag, _)| C::LsFlag(*flag)));
+            v
+        }
+        ProfileSection::AiTools => {
+            let mut v = vec![C::DefaultTool, C::FilterInstalled, C::ChatAccess];
+            // Only uninstalled tools show an Install button — mirror that here so
+            // the ring never lands on a button that isn't drawn.
+            v.extend(AiTool::all().into_iter().filter(|t| !t.on_path()).map(C::Install));
+            // One Edit + Remove pair per custom tool, then the "+ Add tool"
+            // button, so the ring can reach every tool-management control.
+            for t in AiTool::all().into_iter().filter(|t| t.is_custom()) {
+                v.push(C::EditTool(t));
+                v.push(C::RemoveTool(t));
+            }
+            v.push(C::AddTool);
+            v
+        }
+        ProfileSection::Notifications => vec![C::Notifications],
+        ProfileSection::Privacy       => vec![C::Telemetry],
+        // No ring: BookStack uses native text focus, Shortcuts is read-only,
+        // and Notes is color pickers, whose HSL popup the ring can't drive.
+        ProfileSection::BookStack | ProfileSection::Shortcuts | ProfileSection::Notes => vec![],
+    }
+}
+
+/// The section the focus ring currently operates on: the first expanded section
+/// (in display order) that actually has focusable controls. `None` when nothing
+/// ring-able is open, which is how the app knows to leave the keyboard alone.
+pub fn ring_section(
+    expanded: &std::collections::HashSet<ProfileSection>,
+    prefs:    &Prefs,
+) -> Option<ProfileSection> {
+    ProfileSection::ORDER
+        .iter()
+        .copied()
+        .find(|s| expanded.contains(s) && !section_controls(*s, prefs).is_empty())
+}
+
+/// Draw the focus ring around `el` when `on`. The 3px inset is kept in both
+/// states so a row doesn't shift sideways as focus moves onto it.
+fn ring<'a>(on: bool, el: Element<'a, Message>) -> Element<'a, Message> {
+    // Shares the app-wide focus outline (`ui::focus::outline`); the Profile ring
+    // just wants it full-width with roomier padding than the modal rings, and in
+    // the theme's strong-primary shade it has always used.
+    container(el)
+        .padding(3)
+        .width(Length::Fill)
+        .style(move |theme: &Theme| {
+            crate::ui::focus::outline(theme.extended_palette().primary.strong.color, on)
+        })
+        .into()
 }
 
 /// Widget id for the Terminals-plugin Name field — used to focus it after
@@ -58,6 +201,10 @@ pub const NOTES_SEARCH_INPUT: &str = "notes-search-input";
 /// that entry from the category dropdown so they can type straight away.
 pub const NOTES_CATEGORY_INPUT: &str = "notes-category-input";
 
+/// Widget id for the first BookStack credential field — the Alt+5 Profile
+/// section jump drops focus here so the user can type straight into it.
+pub const BOOKSTACK_URL_INPUT: &str = "bookstack-url-input";
+
 const HANDLE_WIDTH: f32 = 5.0;
 
 pub fn view<'a>(
@@ -72,6 +219,12 @@ pub fn view<'a>(
     db_tables: &'a [TableRef],
     telemetry_enabled: bool,
     color_draft: Option<&(PickedColor, String)>,
+    expanded_sections: &std::collections::HashSet<ProfileSection>,
+    profile_focus: Option<usize>,
+    notes_focus: Option<usize>,
+    docs_focus: Option<usize>,
+    recv_focus: Option<usize>,
+    term_focus: Option<usize>,
 ) -> Element<'a, Message> {
     let rctx = ReceiverCtx {
         state:        receivers,
@@ -82,10 +235,12 @@ pub fn view<'a>(
     let pctx = ProfileCtx {
         telemetry_enabled,
         color_draft: color_draft.cloned(),
+        expanded_sections: expanded_sections.clone(),
+        focus: profile_focus,
     };
     let content: Element<'_, Message> = if panel.split {
-        let top    = slot_view(panel, PluginSlot::Top,    prefs, notes, docs, project, terminals, &rctx, &pctx);
-        let bottom = slot_view(panel, PluginSlot::Bottom, prefs, notes, docs, project, terminals, &rctx, &pctx);
+        let top    = slot_view(panel, PluginSlot::Top,    prefs, notes, docs, project, terminals, &rctx, &pctx, notes_focus, docs_focus, recv_focus, term_focus);
+        let bottom = slot_view(panel, PluginSlot::Bottom, prefs, notes, docs, project, terminals, &rctx, &pctx, notes_focus, docs_focus, recv_focus, term_focus);
         let divider = mouse_area(
             container(Space::new(Length::Fill, Length::Fixed(HANDLE_WIDTH)))
                 .width(Length::Fill)
@@ -104,7 +259,7 @@ pub fn view<'a>(
         .height(Length::Fill)
         .into()
     } else {
-        slot_view(panel, PluginSlot::Top, prefs, notes, docs, project, terminals, &rctx, &pctx)
+        slot_view(panel, PluginSlot::Top, prefs, notes, docs, project, terminals, &rctx, &pctx, notes_focus, docs_focus, recv_focus, term_focus)
     };
 
     let panel_body = container(content).width(Length::Fill).height(Length::Fill);
@@ -165,16 +320,35 @@ fn slot_view<'a>(
     terminals: &'a TerminalsState,
     rctx:      &ReceiverCtx<'a>,
     pctx:      &ProfileCtx,
+    notes_focus: Option<usize>,
+    docs_focus: Option<usize>,
+    recv_focus: Option<usize>,
+    term_focus: Option<usize>,
 ) -> Element<'a, Message> {
     let tab = panel.tab(slot);
+    // The Notes/Docs/Receivers/Terminals rings only apply to the top slot (the
+    // keyboard ring targets a single view); the same tab in the bottom slot
+    // renders without highlights.
+    let notes_focus = if matches!(slot, PluginSlot::Top) { notes_focus } else { None };
+    let docs_focus  = if matches!(slot, PluginSlot::Top) { docs_focus  } else { None };
+    let recv_focus  = if matches!(slot, PluginSlot::Top) { recv_focus  } else { None };
+    let term_focus  = if matches!(slot, PluginSlot::Top) { term_focus  } else { None };
     let body: Element<'_, Message> = match tab {
         PluginTab::Profile   => profile_body(prefs, pctx),
-        PluginTab::Notes     => notes_body(notes, project, prefs.accent_tint, prefs.bookstack_configured()),
-        PluginTab::Docs      => docs_panel::view(docs, prefs.accent_tint),
-        PluginTab::Terminals => terminals_body(
-            terminals, prefs.terminal_font_scale, prefs.immutable_system,
+        PluginTab::Notes     => notes_body(
+            notes,
+            project,
+            prefs.accent_tint,
+            prefs.picked_color(PickedColor::NotePinned),
+            prefs.picked_color(PickedColor::NoteGlobal),
+            prefs.bookstack_configured(),
+            notes_focus,
         ),
-        PluginTab::Receivers => receivers_panel::view(rctx),
+        PluginTab::Docs      => docs_panel::view(docs, prefs.accent_tint, docs_focus),
+        PluginTab::Terminals => terminals_body(
+            terminals, prefs.terminal_font_scale, prefs.immutable_system, term_focus,
+        ),
+        PluginTab::Receivers => receivers_panel::view(rctx, recv_focus),
     };
 
     column![
@@ -331,6 +505,16 @@ fn menu_card_bg(_theme: &Theme) -> container::Style {
 // ── Profile plugin ────────────────────────────────────────────────────────────
 
 fn profile_body<'a>(prefs: &'a Prefs, pctx: &ProfileCtx) -> Element<'a, Message> {
+    use ProfileControl as C;
+    // The one control the keyboard ring is on, if any — shared by every section
+    // builder below so exactly one row draws the ring (control variants are
+    // unique to a section, so passing it to all of them is unambiguous).
+    let focused: Option<ProfileControl> = pctx.focus.and_then(|i| {
+        ring_section(&pctx.expanded_sections, prefs)
+            .and_then(|s| section_controls(s, prefs).get(i).copied())
+    });
+    let f = |c: C| focused == Some(c);
+
     let palette_picker = labeled_row(
         "Theme:",
         pick_list(Palette::ALL, Some(prefs.palette), Message::PrefsPaletteChanged)
@@ -375,30 +559,57 @@ fn profile_body<'a>(prefs: &'a Prefs, pctx: &ProfileCtx) -> Element<'a, Message>
         pctx,
     );
 
-    let content = column![
-        about_section(),
-        Space::new(Length::Shrink, Length::Fixed(4.0)),
-        text("Appearance").size(15),
-        palette_picker,
-        mode_picker,
-        font_picker,
-        term_font_picker,
+    let appearance_body = column![
+        ring(f(C::Theme),    palette_picker),
+        ring(f(C::Mode),     mode_picker),
+        ring(f(C::FontSize), font_picker),
+        ring(f(C::TermFont), term_font_picker),
         accent_picker,
         active_picker,
-        Space::new(Length::Shrink, Length::Fixed(8.0)),
-        shell_section(prefs),
-        Space::new(Length::Shrink, Length::Fixed(8.0)),
-        tools_section(prefs.default_tool, prefs.filter_tools_to_installed, prefs.chat_access),
-        Space::new(Length::Shrink, Length::Fixed(8.0)),
-        bookstack_section(prefs),
-        Space::new(Length::Shrink, Length::Fixed(8.0)),
-        keyboard_shortcuts_section(),
-        Space::new(Length::Shrink, Length::Fixed(8.0)),
-        notifications_section(prefs),
-        Space::new(Length::Shrink, Length::Fixed(8.0)),
-        privacy_section(pctx),
     ]
-    .spacing(8);
+    .spacing(6);
+
+    // Notes list colors — the fill of a note row by scope, so pinned and global
+    // notes are told apart by color, not just the pushpin. Each defaults to a
+    // theme shade (Reset returns to it); a pick overrides it in every theme.
+    let note_pinned_picker = color_row(
+        "Pinned note:",
+        PickedColor::NotePinned,
+        "Fill of a note pinned to this project. Defaults to the theme's primary.",
+        prefs,
+        pctx,
+    );
+    let note_global_picker = color_row(
+        "Global note:",
+        PickedColor::NoteGlobal,
+        "Fill of a global note, shown in every project. Defaults to the theme's faintest shade.",
+        prefs,
+        pctx,
+    );
+    let notes_body_section = column![note_pinned_picker, note_global_picker].spacing(6);
+
+    let exp = |s: ProfileSection| pctx.expanded_sections.contains(&s);
+
+    // The whole tab is an accordion now: a short header per section, its body
+    // shown only when expanded, so the Profile stays scannable however many
+    // settings it grows. The version stamp stays pinned and always visible.
+    let content = column![
+        about_section(),
+        Space::new(Length::Shrink, Length::Fixed(6.0)),
+        collapsible(ProfileSection::Appearance, "Appearance", exp(ProfileSection::Appearance), appearance_body.into()),
+        collapsible(ProfileSection::MoveHighlight, "Tab move highlight", exp(ProfileSection::MoveHighlight), flash_section(prefs, pctx, focused)),
+        collapsible(ProfileSection::Notes, "Notes", exp(ProfileSection::Notes), notes_body_section.into()),
+        collapsible(ProfileSection::Shell, "Shell", exp(ProfileSection::Shell), shell_section(prefs, focused)),
+        collapsible(ProfileSection::AiTools, "AI tools", exp(ProfileSection::AiTools), tools_section(prefs.default_tool, prefs.filter_tools_to_installed, prefs.chat_access, focused)),
+        // BookStack sync hidden for now — the section and `bookstack_section`
+        // builder are kept intact (just not rendered or in ORDER) so re-enabling
+        // is a one-line restore. Also dropped from `ProfileSection::ORDER`.
+        // collapsible(ProfileSection::BookStack, "BookStack sync", exp(ProfileSection::BookStack), bookstack_section(prefs)),
+        collapsible(ProfileSection::Shortcuts, "Keyboard shortcuts", exp(ProfileSection::Shortcuts), keyboard_shortcuts_section()),
+        collapsible(ProfileSection::Notifications, "Notifications", exp(ProfileSection::Notifications), notifications_section(prefs, focused)),
+        collapsible(ProfileSection::Privacy, "Privacy", exp(ProfileSection::Privacy), privacy_section(pctx, focused)),
+    ]
+    .spacing(10);
 
     // Scroll the whole tab: at larger font sizes the callout sections outgrow the
     // panel, so without this the lower sections (keyboard shortcuts) get clipped.
@@ -477,6 +688,72 @@ fn color_row<'a>(
     .into()
 }
 
+/// Controls for the move-highlight — the flash on a tab a keyboard shortcut
+/// just slid to a new slot. Taste varies a lot (one user's "obvious" is
+/// another's "seizure"), so brightness, flair width, pulse length and colour
+/// are all here rather than hard-coded.
+fn flash_section<'a>(
+    prefs:   &'a Prefs,
+    pctx:    &ProfileCtx,
+    focused: Option<ProfileControl>,
+) -> Element<'a, Message> {
+    let f = |c: ProfileControl| focused == Some(c);
+    let brightness = ring(f(ProfileControl::FlashBrightness), flash_slider(
+        "Brightness:", 0.1..=1.0, 0.01, prefs.flash_brightness,
+        Message::PrefsFlashBrightnessChanged,
+    ));
+    let width = ring(f(ProfileControl::FlashWidth), flash_slider(
+        "Flair width:", 0.0..=1.0, 0.01, prefs.flash_width,
+        Message::PrefsFlashWidthChanged,
+    ));
+    let seconds = ring(f(ProfileControl::FlashSeconds), flash_slider(
+        "Pulse length:",
+        crate::prefs::FLASH_SECONDS_MIN..=crate::prefs::FLASH_SECONDS_MAX,
+        0.1, prefs.flash_seconds,
+        Message::PrefsFlashSecondsChanged,
+    ));
+    let color = color_row(
+        "Flash color:",
+        PickedColor::Flash,
+        "Defaults to the theme's active color; pick your own to make a move stand out more.",
+        prefs,
+        pctx,
+    );
+
+    column![
+        text("The flash on a tab you slide with the keyboard — Alt+←/→ for \
+              projects, Alt+Shift+←/→ for agents. Turn it up to make a move \
+              obvious, or down for a subtle nudge.")
+            .size(11),
+        brightness,
+        width,
+        seconds,
+        color,
+    ]
+    .spacing(6)
+    .into()
+}
+
+/// One labelled slider in the move-highlight section: applies live on drag
+/// (`on_change`) and saves once on release, matching the colour picker's feel.
+fn flash_slider<'a>(
+    label:     &'a str,
+    range:     std::ops::RangeInclusive<f32>,
+    step:      f32,
+    value:     f32,
+    on_change: impl Fn(f32) -> Message + 'a,
+) -> Element<'a, Message> {
+    row![
+        text(label).size(13).width(Length::Fixed(110.0)),
+        slider(range, value, on_change)
+            .step(step)
+            .on_release(Message::PrefsFlashCommitted),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 /// Linearly blend `a` toward `b` by `t` (0.0 = all `a`, 1.0 = all `b`), keeping
 /// full opacity. Used to derive theme-aware callout tints and readable headings.
 fn mix(a: Color, b: Color, t: f32) -> Color {
@@ -499,9 +776,11 @@ const KEYS_ACCENT:     Color = Color { r: 0.36, g: 0.55, b: 0.94, a: 1.0 };
 /// The callout accent for a given AI tool.
 fn tool_accent(tool: AiTool) -> Color {
     match tool {
-        AiTool::Claude   => CLAUDE_ACCENT,
-        AiTool::Windsurf => WINDSURF_ACCENT,
-        AiTool::Gemini   => GEMINI_ACCENT,
+        AiTool::Claude    => CLAUDE_ACCENT,
+        AiTool::Windsurf  => WINDSURF_ACCENT,
+        AiTool::Gemini    => GEMINI_ACCENT,
+        // Custom tools share the neutral blue of the keyboard reference.
+        AiTool::Custom(_) => KEYS_ACCENT,
     }
 }
 
@@ -519,6 +798,74 @@ fn readable_accent(accent: Color, theme: &Theme) -> Color {
 /// Wrap a section in a highlighted "callout" box: a tinted panel with a colored
 /// bar down the left edge and an accent-colored heading, so it reads as a
 /// pulled-out note instead of blending into the surrounding body text.
+/// A collapsible Profile section: a clickable header (caret + title + a
+/// hairline out to the edge) over `body`, which shows only while expanded.
+/// Clicking the header toggles it via [`Message::ProfileSectionToggled`]. This
+/// is what keeps the Profile tab scannable as it grows — a reader sees the list
+/// of sections and opens only the one they came for.
+fn collapsible<'a>(
+    section:  ProfileSection,
+    title:    &'static str,
+    expanded: bool,
+    body:     Element<'a, Message>,
+) -> Element<'a, Message> {
+    let caret = if expanded { "\u{25BE}" } else { "\u{25B8}" }; // ▾ / ▸
+
+    // The digit that jumps here from anywhere — Alt+<n>, where n is this
+    // section's 1-based spot in `ProfileSection::ORDER` (the very list the
+    // Alt-jump indexes, so the label can't drift from the shortcut). Shown as a
+    // quiet left column so the reader can see which key reaches each section.
+    // Beyond the 9 the number row offers there's no shortcut, so no number.
+    let key_hint = ProfileSection::ORDER
+        .iter()
+        .position(|s| *s == section)
+        .filter(|i| *i < 9)
+        .map(|i| i + 1);
+    let key_hint = container(
+        text(key_hint.map(|n| n.to_string()).unwrap_or_default())
+            .font(Font::MONOSPACE)
+            .size(11),
+    )
+    .width(Length::Fixed(12.0))
+    .style(|theme: &Theme| container::Style {
+        // Muted like the hairline: a hint when looked for, quiet otherwise.
+        text_color: Some(Color { a: 0.5, ..theme.extended_palette().background.base.text }),
+        ..Default::default()
+    });
+
+    // A hairline to the right of the title so each header reads as a divider,
+    // not just another line of text. Theme foreground at low alpha, so it shows
+    // in both light and dark without picking up an accent.
+    let rule = container(Space::new(Length::Fill, Length::Fixed(1.0)))
+        .width(Length::Fill)
+        .style(|theme: &Theme| container::Style {
+            background: Some(Background::Color(Color {
+                a: 0.18,
+                ..theme.extended_palette().background.base.text
+            })),
+            ..Default::default()
+        });
+
+    let header = mouse_area(
+        row![
+            key_hint,
+            text(caret).font(ICON_FONT).size(11),
+            text(title).size(15),
+            rule,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .interaction(iced::mouse::Interaction::Pointer)
+    .on_press(Message::ProfileSectionToggled(section));
+
+    if expanded {
+        column![header, body].spacing(8).into()
+    } else {
+        header.into()
+    }
+}
+
 fn callout<'a>(
     accent:  Color,
     heading: &'a str,
@@ -581,10 +928,12 @@ fn keyboard_shortcuts_section() -> Element<'static, Message> {
         ("Projects", &[
             ("Ctrl+Shift+]  /  [",       "Next / previous project session"),
             ("Ctrl+1 … 9",               "Jump to project session N (number row or keypad)"),
+            ("Alt+←  /  →",              "Move the active project tab left / right"),
             ("Ctrl+Shift+E",             "Show / hide the file explorer"),
         ]),
         ("Agent panes", &[
             ("Ctrl+Shift+→  /  ←",       "Cycle panes (includes the toolbox)"),
+            ("Alt+Shift+←  /  →",        "Move the active agent tab left / right"),
             ("Ctrl+Shift+A",             "Cycle agent panes only (skips the toolbox)"),
             ("Ctrl+Shift+1 … 9",         "Jump straight to agent pane N — the panes it skips are not started"),
             ("Ctrl+Shift+↓  /  ↑",       "Next / previous pane needing attention"),
@@ -601,12 +950,21 @@ fn keyboard_shortcuts_section() -> Element<'static, Message> {
             ("Ctrl+Shift+B",             "Toggle the toolbox panel"),
             ("Ctrl+Shift+F",             "Expand to full width / restore the main area"),
             ("Ctrl+Shift+PgDn  /  PgUp", "Cycle the toolbox's tools"),
+            ("Alt+P / N / D / T / S",    "Jump to a tool (Profile / Notes / Docs / Terminals / SSH); re-press to close"),
+            ("Ctrl+Shift+I",             "SSH tool: hide / show the categories & devices list"),
             ("Ctrl+Shift+S",             "Search this project's _specs / _docs"),
             ("Ctrl+Shift+G",             "Search notes"),
         ]),
+        ("Profile", &[
+            ("Alt+1 … 8",                "Open the Profile at section N (Appearance → Privacy); re-press to collapse"),
+            ("Tab / Shift+Tab, ↑ / ↓",   "Move the focus ring between the open section's controls"),
+            ("← / →",                    "Adjust the focused control (cycle a picker, nudge a slider)"),
+            ("Enter / Space",            "Activate the focused control (toggle, press, cycle a picker)"),
+            ("Esc",                      "Drop the focus ring"),
+        ]),
         ("Terminal", &[
             ("Ctrl+Shift+C  /  V",       "Copy / paste in the terminal"),
-            ("Ctrl+Shift+N",             "New note from the selection"),
+            ("Ctrl+Shift+N",             "New note (then T = text, S = spec)"),
         ]),
         ("App", &[
             ("Ctrl+Shift+Q",             "Quit frms"),
@@ -633,7 +991,7 @@ fn keyboard_shortcuts_section() -> Element<'static, Message> {
             );
         }
     }
-    callout(KEYS_ACCENT, "Keyboard shortcuts", col.into())
+    col.into()
 }
 
 /// One group label inside the shortcut reference: an accent-tinted, upper-case
@@ -667,14 +1025,13 @@ fn shortcut_group_header(area: &str) -> Element<'static, Message> {
 /// Desktop-notification controls. On by default; this is the opt-out for the
 /// background toast frms raises when an agent needs attention while frms isn't
 /// the focused window.
-fn notifications_section(prefs: &Prefs) -> Element<'static, Message> {
+fn notifications_section(prefs: &Prefs, focused: Option<ProfileControl>) -> Element<'static, Message> {
     let toggle = iced::widget::checkbox("Notify when an agent needs attention", prefs.notifications)
         .on_toggle(Message::PrefsNotificationsToggled)
         .text_size(13);
 
     column![
-        text("Notifications").size(15),
-        toggle,
+        ring(focused == Some(ProfileControl::Notifications), toggle.into()),
         text("Raises a desktop notification when a Build session stops on a \
               question, or a Research/Chat reply finishes, while frms is in the \
               background. Uses your desktop's notification service (notify-send \
@@ -689,14 +1046,13 @@ fn notifications_section(prefs: &Prefs) -> Element<'static, Message> {
 /// its opt-out; the install/app-open count always reports and is stated here so
 /// the toggle isn't read as covering more than it does. Disclosure of exactly
 /// what's collected (anonymous, no PII) either way.
-fn privacy_section(pctx: &ProfileCtx) -> Element<'static, Message> {
+fn privacy_section(pctx: &ProfileCtx, focused: Option<ProfileControl>) -> Element<'static, Message> {
     let toggle = iced::widget::checkbox("Share anonymous usage data", pctx.telemetry_enabled)
         .on_toggle(Message::PrefsTelemetryToggled)
         .text_size(13);
 
     column![
-        text("Privacy").size(15),
-        toggle,
+        ring(focused == Some(ProfileControl::Telemetry), toggle.into()),
         text("Helps improve frms. Sends coarse feature usage and crash reports — \
               never file names, project paths, prompts, keys, or any personal \
               data. Off any time here.")
@@ -714,12 +1070,14 @@ fn privacy_section(pctx: &ProfileCtx) -> Element<'static, Message> {
 /// toggle that makes them remember their toolbox, and the `ls` flags they alias
 /// `ls` to. Both only ever affect *new* shells — pushing either into a terminal
 /// that's already open would type into whatever program is running there.
-fn shell_section(prefs: &Prefs) -> Element<'static, Message> {
-    let immutable = iced::widget::checkbox(
+fn shell_section(prefs: &Prefs, focused: Option<ProfileControl>) -> Element<'static, Message> {
+    let f = |c: ProfileControl| focused == Some(c);
+    let immutable = ring(f(ProfileControl::ImmutableSystem), iced::widget::checkbox(
         "Immutable system (toolbox / distrobox)", prefs.immutable_system,
     )
     .on_toggle(Message::PrefsImmutableSystemToggled)
-    .text_size(12);
+    .text_size(12)
+    .into());
 
     let immutable_detail = text(
         "For atomic distros like Fedora Silverblue, where the work happens \
@@ -732,11 +1090,13 @@ fn shell_section(prefs: &Prefs) -> Element<'static, Message> {
     // bare `-l`/`-h` boxes would either wrap badly or hide what each one does.
     let mut flags = Column::new().spacing(2);
     for (flag, label) in crate::prefs::LS_FLAGS {
-        flags = flags.push(
+        flags = flags.push(ring(
+            f(ProfileControl::LsFlag(flag)),
             iced::widget::checkbox(format!("-{flag}   {label}"), prefs.ls_flag(flag))
                 .on_toggle(move |on| Message::PrefsLsFlagToggled(flag, on))
-                .text_size(12),
-        );
+                .text_size(12)
+                .into(),
+        ));
     }
 
     // Show the exact command the shells will run, so the flag combination isn't
@@ -747,7 +1107,6 @@ fn shell_section(prefs: &Prefs) -> Element<'static, Message> {
     };
 
     column![
-        text("Shell").size(15),
         immutable,
         immutable_detail,
         Space::new(Length::Shrink, Length::Fixed(4.0)),
@@ -773,22 +1132,25 @@ fn tools_section(
     default_tool:    AiTool,
     filter_installed: bool,
     chat_access:     crate::chat_api::ChatAccess,
+    focused:         Option<ProfileControl>,
 ) -> Element<'static, Message> {
-    let default_picker = labeled_row(
+    let f = |c: ProfileControl| focused == Some(c);
+    let default_picker = ring(f(ProfileControl::DefaultTool), labeled_row(
         "Default tool:",
-        pick_list(AiTool::ALL, Some(default_tool), Message::PrefsDefaultToolChanged)
+        pick_list(AiTool::all(), Some(default_tool), Message::PrefsDefaultToolChanged)
             .text_size(13)
             .into(),
-    );
-    let filter_toggle = iced::widget::checkbox(
+    ));
+    let filter_toggle = ring(f(ProfileControl::FilterInstalled), iced::widget::checkbox(
         "Only show installed tools in the + Agent picker", filter_installed,
     )
     .on_toggle(Message::PrefsFilterToolsToggled)
-    .text_size(12);
+    .text_size(12)
+    .into());
 
     // Research/Chat panes run the same Claude Code harness as a Build pane, in
     // the session's project directory — this is the ceiling on what it's handed.
-    let access_picker = labeled_row(
+    let access_picker = ring(f(ProfileControl::ChatAccess), labeled_row(
         "Chat pane access:",
         pick_list(
             crate::chat_api::ChatAccess::ALL,
@@ -797,26 +1159,35 @@ fn tools_section(
         )
         .text_size(13)
         .into(),
-    );
+    ));
     let access_detail = text(chat_access.detail()).font(UI_FONT).size(11);
 
     let mut col = column![
-        text("AI tools").size(15),
         default_picker,
         filter_toggle,
         access_picker,
         access_detail,
     ]
     .spacing(8);
-    for &tool in AiTool::ALL {
-        col = col.push(tool_callout(tool));
+    for tool in AiTool::all() {
+        col = col.push(tool_callout(tool, focused));
     }
+    // Add a user-defined CLI (e.g. another terminal agent) without a rebuild;
+    // it then shows up here and in the "+ Agent" picker like a built-in.
+    col = col.push(ring(
+        f(ProfileControl::AddTool),
+        button(text("+ Add tool").size(12).font(UI_FONT))
+            .padding([5, 12])
+            .on_press(Message::ToolDialogOpened(None))
+            .style(buttons::secondary)
+            .into(),
+    ));
     col.into()
 }
 
 /// One tool's status callout: install state, sign-in hint, and an Install
 /// button when the CLI isn't on `PATH`.
-fn tool_callout(tool: AiTool) -> Element<'static, Message> {
+fn tool_callout(tool: AiTool, focused: Option<ProfileControl>) -> Element<'static, Message> {
     let installed = tool.on_path();
     let label     = tool.label();
 
@@ -835,14 +1206,47 @@ fn tool_callout(tool: AiTool) -> Element<'static, Message> {
                          tool.login_hint()))
                 .size(11),
         );
-    } else {
+    } else if tool.has_install_command() {
         // Point at the install command and offer to run it in a terminal.
         body = body.push(
             text(format!("Agent panes need it. Install runs:  {}  — then {}",
                          tool.install_command(), tool.login_hint()))
                 .size(11),
         );
-        body = body.push(install_button(tool));
+        body = body.push(ring(
+            focused == Some(ProfileControl::Install(tool)),
+            install_button(tool),
+        ));
+    } else {
+        // A custom tool with no install command the user gave — just say where
+        // to put it (there's nothing to run).
+        body = body.push(
+            text(format!("Put the '{}' CLI on your PATH, then {}",
+                         tool.binary(), tool.login_hint()))
+                .size(11),
+        );
+    }
+
+    // Custom tools can be edited or removed; built-ins are fixed.
+    if tool.is_custom() {
+        body = body.push(row![
+            ring(
+                focused == Some(ProfileControl::EditTool(tool)),
+                button(text("Edit").size(12).font(UI_FONT))
+                    .padding([4, 10])
+                    .on_press(Message::ToolDialogOpened(Some(tool.as_str().to_string())))
+                    .style(buttons::secondary)
+                    .into(),
+            ),
+            ring(
+                focused == Some(ProfileControl::RemoveTool(tool)),
+                button(text("Remove").size(12).font(UI_FONT))
+                    .padding([4, 10])
+                    .on_press(Message::ToolRemoved(tool.as_str().to_string()))
+                    .style(buttons::secondary)
+                    .into(),
+            ),
+        ].spacing(8));
     }
 
     callout(tool_accent(tool), label, body.into())
@@ -875,6 +1279,9 @@ fn install_button(tool: AiTool) -> Element<'static, Message> {
 /// button in the Notes tab stays hidden, so a user without a BookStack instance
 /// can leave this untouched. The token is stored in plaintext in `prefs.json`,
 /// the same as the Cloud SQL credential path — stated here so that's no surprise.
+// Not rendered while the BookStack sync section is hidden in `profile_body`;
+// kept so re-enabling is a one-line change.
+#[allow(dead_code)]
 fn bookstack_section<'a>(prefs: &'a Prefs) -> Element<'a, Message> {
     let status = if prefs.bookstack_configured() {
         text("Configured — the Notes tab shows a “Sync with BookStack” button.")
@@ -885,20 +1292,19 @@ fn bookstack_section<'a>(prefs: &'a Prefs) -> Element<'a, Message> {
     };
 
     column![
-        text("BookStack sync").size(15),
         text("Two-way sync between your notes and a BookStack wiki. Each project \
               becomes a book, each category a chapter, and each note a page — all \
               filed under a shelf. Syncing pushes local edits, pulls pages you \
               wrote in BookStack, and flags notes that changed on both sides for \
               you to resolve. Optional: leave blank if you don't use BookStack.")
             .font(UI_FONT).size(11),
-        bookstack_field("URL:", "https://wiki.example.com", &prefs.bookstack_url,
+        bookstack_field(BOOKSTACK_URL_INPUT, "URL:", "https://wiki.example.com", &prefs.bookstack_url,
                         false, Message::PrefsBookStackUrlEdited),
-        bookstack_field("Token ID:", "API token id", &prefs.bookstack_token_id,
+        bookstack_field("bookstack-tokenid-input", "Token ID:", "API token id", &prefs.bookstack_token_id,
                         false, Message::PrefsBookStackTokenIdEdited),
-        bookstack_field("Token secret:", "API token secret", &prefs.bookstack_token_secret,
+        bookstack_field("bookstack-secret-input", "Token secret:", "API token secret", &prefs.bookstack_token_secret,
                         true, Message::PrefsBookStackTokenSecretEdited),
-        bookstack_field("Shelf:", crate::prefs::DEFAULT_BOOKSTACK_SHELF, &prefs.bookstack_shelf,
+        bookstack_field("bookstack-shelf-input", "Shelf:", crate::prefs::DEFAULT_BOOKSTACK_SHELF, &prefs.bookstack_shelf,
                         false, Message::PrefsBookStackShelfEdited),
         text("Create the token in BookStack under your profile → API Tokens. \
               It's stored in plaintext in prefs.json.")
@@ -912,13 +1318,18 @@ fn bookstack_section<'a>(prefs: &'a Prefs) -> Element<'a, Message> {
 /// One labeled config field for [`bookstack_section`]. `secure` masks the input
 /// (used for the token secret).
 fn bookstack_field<'a>(
+    id:          &'static str,
     label:       &'a str,
     placeholder: &'a str,
     value:       &'a str,
     secure:      bool,
     on_input:    fn(String) -> Message,
 ) -> Element<'a, Message> {
+    // The ids give the fields a stable Tab order and let the Alt+5 jump focus
+    // the first one; Tab/Shift+Tab then walks them via iced's focus traversal
+    // (see the Profile branch of `Message::TabPressed`).
     let input = text_input(placeholder, value)
+        .id(text_input::Id::new(id))
         .on_input(on_input)
         .secure(secure)
         .size(12)
@@ -938,14 +1349,154 @@ fn labeled_row<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a,
 
 // ── Notes plugin ──────────────────────────────────────────────────────────────
 
+/// Catalogue order of the note-body format buttons — shared by the format bar
+/// and the focus ring so their order matches.
+const NOTE_FORMATS: [NoteFormat; 12] = [
+    NoteFormat::Bold, NoteFormat::Italic, NoteFormat::Strikethrough, NoteFormat::Code,
+    NoteFormat::H1, NoteFormat::H2, NoteFormat::H3,
+    NoteFormat::Bullet, NoteFormat::Numbered, NoteFormat::Quote, NoteFormat::CodeBlock,
+    NoteFormat::Link,
+];
+
+/// One stop on the Notes panel's keyboard focus ring, in the order the panel
+/// lays them out (list down the left, then the editor's controls). The free-form
+/// body `text_editor` isn't a stop — iced 0.13 can't focus it by id — so it's
+/// entered by pressing Enter on [`NotesFocus::Title`] (its `on_submit` →
+/// `NotesFocusBody`) and left with Esc.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum NotesFocus {
+    NewNote,
+    Search,
+    /// A category group header (its key: the category name, or "" for General).
+    Category(String),
+    /// A note row, by id.
+    Note(u64),
+    // Editor side (only when a note is selected and no conflict is open):
+    CatPick,
+    CatInput,
+    CatAdd,
+    CatCancel,
+    Pin,
+    Prompt,
+    Delete,
+    Title,
+    Format(NoteFormat),
+    ViewMode(NoteViewMode),
+}
+
+impl NotesFocus {
+    /// The text-input id to focus when the ring lands here, or `None` for a
+    /// button (reached by blurring every field — see [`crate::ui::focus`]).
+    pub fn text_input_id(&self) -> Option<text_input::Id> {
+        match self {
+            NotesFocus::Search   => Some(text_input::Id::new(NOTES_SEARCH_INPUT)),
+            NotesFocus::Title    => Some(text_input::Id::new(NOTES_TITLE_INPUT)),
+            NotesFocus::CatInput => Some(text_input::Id::new(NOTES_CATEGORY_INPUT)),
+            _ => None,
+        }
+    }
+
+    /// The message this control activates on Enter/Space — the same one its
+    /// button/row uses. Text fields return `None` (they handle their own keys).
+    /// `selected` is the selected note id, needed by the editor-side controls.
+    /// `CatPick` is handled by the caller (it needs the category options).
+    pub fn activate(&self, selected: Option<u64>) -> Option<Message> {
+        match self {
+            NotesFocus::NewNote    => Some(Message::NotesNewOpened),
+            NotesFocus::Category(k) => Some(Message::NotesCategoryToggleCollapsed(k.clone())),
+            NotesFocus::Note(id)   => Some(Message::NotesSelected(*id)),
+            NotesFocus::CatAdd     => Some(Message::NotesCategoryCommit),
+            NotesFocus::CatCancel  => Some(Message::NotesCategoryCancel),
+            NotesFocus::Pin        => selected.map(Message::NotesPinToggled),
+            NotesFocus::Prompt     => Some(Message::NotesPromptAgent),
+            NotesFocus::Delete     => selected.map(Message::NotesDelete),
+            NotesFocus::Format(f)  => Some(Message::NotesFormat(*f)),
+            NotesFocus::ViewMode(m) => Some(Message::NotesViewMode(*m)),
+            // Text fields and the pick_list (caller-handled) have no activate msg.
+            NotesFocus::Search | NotesFocus::Title | NotesFocus::CatInput
+            | NotesFocus::CatPick => None,
+        }
+    }
+}
+
+/// The Notes panel's focus ring in visual (Tab) order — list down the left, then
+/// the selected note's editor controls. Must mirror exactly what [`notes_list`]
+/// and [`notes_editor`] render, or the highlight and the index would disagree.
+pub fn notes_focus_targets(notes: &NotesState, project: Option<&str>) -> Vec<NotesFocus> {
+    let mut v = vec![NotesFocus::NewNote, NotesFocus::Search];
+
+    // List — mirror `notes_list`'s grouping.
+    let visible = notes.visible_notes(project);
+    if !visible.is_empty() {
+        let searching = notes.is_searching();
+        let categories = notes.categories_in(project);
+        if categories.is_empty() {
+            v.extend(visible.iter().map(|n| NotesFocus::Note(n.id)));
+        } else {
+            for cat in &categories {
+                let members: Vec<&&Note> = visible.iter()
+                    .filter(|n| n.category.as_deref() == Some(cat.as_str()))
+                    .collect();
+                if members.is_empty() { continue; }
+                v.push(NotesFocus::Category(cat.clone()));
+                if searching || !notes.is_category_collapsed(cat) {
+                    v.extend(members.iter().map(|n| NotesFocus::Note(n.id)));
+                }
+            }
+            let uncat: Vec<&&Note> = visible.iter().filter(|n| n.category.is_none()).collect();
+            if !uncat.is_empty() {
+                v.push(NotesFocus::Category(String::new()));
+                if searching || !notes.is_category_collapsed("") {
+                    v.extend(uncat.iter().map(|n| NotesFocus::Note(n.id)));
+                }
+            }
+        }
+    }
+
+    // Editor — mirror `notes_editor`, only when a note is selected, visible, and
+    // no conflict has taken over the pane.
+    let selected = notes.selected
+        .and_then(|id| notes.notes.iter().find(|n| n.id == id))
+        .filter(|n| n.visible_in(project));
+    if notes.open_conflict().is_none() && selected.is_some() {
+        if notes.adding_category {
+            v.push(NotesFocus::CatInput);
+            v.push(NotesFocus::CatAdd);
+            v.push(NotesFocus::CatCancel);
+        } else {
+            v.push(NotesFocus::CatPick);
+        }
+        v.push(NotesFocus::Pin);
+        v.push(NotesFocus::Prompt);
+        v.push(NotesFocus::Delete);
+        v.push(NotesFocus::Title);
+        if notes.view_mode != NoteViewMode::Preview {
+            v.extend(NOTE_FORMATS.iter().map(|f| NotesFocus::Format(*f)));
+        }
+        v.push(NotesFocus::ViewMode(NoteViewMode::Edit));
+        v.push(NotesFocus::ViewMode(NoteViewMode::Split));
+        v.push(NotesFocus::ViewMode(NoteViewMode::Preview));
+    }
+    v
+}
+
 fn notes_body<'a>(
     notes:           &'a NotesState,
     project:         Option<&'a str>,
     folder:          Color,
+    pinned_base:     Color,
+    global_base:     Color,
     bookstack_ready: bool,
+    focus:           Option<usize>,
 ) -> Element<'a, Message> {
-    let list = notes_list(notes, project, folder, bookstack_ready);
-    let editor = notes_editor(notes, project, folder);
+    // Resolve the ring index to the control it points at, so each builder can
+    // light exactly the one it owns.
+    let targets = notes_focus_targets(notes, project);
+    let cur: Option<NotesFocus> = focus.and_then(|i| targets.get(i).cloned());
+    let cur = cur.as_ref();
+
+    let list = notes_list(notes, project, folder, pinned_base, global_base, bookstack_ready, cur);
+    let editor = notes_editor(notes, project, folder, cur);
 
     row![
         container(list)
@@ -965,13 +1516,21 @@ fn notes_list<'a>(
     notes:           &'a NotesState,
     project:         Option<&'a str>,
     folder:          Color,
+    pinned_base:     Color,
+    global_base:     Color,
     bookstack_ready: bool,
+    cur:             Option<&NotesFocus>,
 ) -> Element<'a, Message> {
-    let new_btn = button(text("+ New").font(UI_FONT).size(buttons::TEXT_SIZE))
-        .on_press(Message::NotesNew)
-        .padding(buttons::PADDING)
-        .style(buttons::primary)
-        .width(Length::Fill);
+    // "+ New" opens the type chooser (Text note / Spec) as a modal, so the list
+    // never shifts under the cursor the way an inline dropdown would.
+    let new_btn = crate::ui::focus::highlight_themed(
+        button(text("+ New").font(UI_FONT).size(buttons::TEXT_SIZE))
+            .on_press(Message::NotesNewOpened)
+            .padding(buttons::PADDING)
+            .style(buttons::primary)
+            .width(Length::Fill),
+        cur == Some(&NotesFocus::NewNote),
+    );
 
     // Searches title, body, and category — see `NotesState::matches_search`.
     // ✕ clears it, and only appears while there's something to clear.
@@ -999,7 +1558,13 @@ fn notes_list<'a>(
     // project stays out of the way — and only those matching the search.
     let visible: Vec<&Note> = notes.visible_notes(project);
 
-    let mut list = Column::new().spacing(2).width(Length::Fill);
+    // Reserve room down the right for the scrollbar, which iced paints *over*
+    // the content — without this it covers the right edge of the category and
+    // note buttons once the list is tall enough to scroll.
+    let mut list = Column::new()
+        .spacing(2)
+        .width(Length::Fill)
+        .padding(padding::right(12));
     if visible.is_empty() {
         // Distinguish "you have no notes" from "your search hid them all" —
         // otherwise a stale filter reads as data loss.
@@ -1015,7 +1580,7 @@ fn notes_list<'a>(
         if categories.is_empty() {
             // No categories in use — keep the list flat and uncluttered.
             for n in &visible {
-                list = list.push(note_row(n, notes.selected == Some(n.id), None));
+                list = list.push(note_row(n, notes.selected == Some(n.id), None, pinned_base, global_base, cur));
             }
         } else {
             // Grouped: each named category (sorted), then the uncategorized
@@ -1026,10 +1591,10 @@ fn notes_list<'a>(
                     .collect();
                 if members.is_empty() { continue; }
                 let collapsed = !searching && notes.is_category_collapsed(cat);
-                list = list.push(category_header(cat, cat, collapsed, members.len(), folder));
+                list = list.push(category_header(cat, cat, collapsed, members.len(), folder, cur));
                 if !collapsed {
                     for n in members {
-                        list = list.push(note_row(n, notes.selected == Some(n.id), Some(folder)));
+                        list = list.push(note_row(n, notes.selected == Some(n.id), Some(folder), pinned_base, global_base, cur));
                     }
                 }
             }
@@ -1039,11 +1604,11 @@ fn notes_list<'a>(
             if !uncategorized.is_empty() {
                 let collapsed = !searching && notes.is_category_collapsed("");
                 list = list.push(
-                    category_header(UNCATEGORIZED_LABEL, "", collapsed, uncategorized.len(), folder),
+                    category_header(UNCATEGORIZED_LABEL, "", collapsed, uncategorized.len(), folder, cur),
                 );
                 if !collapsed {
                     for n in uncategorized {
-                        list = list.push(note_row(n, notes.selected == Some(n.id), Some(folder)));
+                        list = list.push(note_row(n, notes.selected == Some(n.id), Some(folder), pinned_base, global_base, cur));
                     }
                 }
             }
@@ -1059,8 +1624,11 @@ fn notes_list<'a>(
     .height(Length::Fill);
 
     // The BookStack sync footer only appears once the feature is configured in
-    // Profile, so a user without a BookStack instance never sees it.
-    if bookstack_ready {
+    // Profile, so a user without a BookStack instance never sees it. Hidden
+    // outright for now alongside the Profile sync section — flip this flag back
+    // to re-enable; the `bookstack_footer` builder and wiring are kept intact.
+    const SHOW_BOOKSTACK_SYNC: bool = false;
+    if SHOW_BOOKSTACK_SYNC && bookstack_ready {
         col = col.push(bookstack_footer(notes));
     }
 
@@ -1173,7 +1741,15 @@ const NOTE_INDENT: f32 = 10.0;
 /// (same idiom as pinned terminals). `folder` — `Some` for a note filed under a
 /// category — indents the row behind a rule in that folder's color, tying it to
 /// the header above it.
-fn note_row<'a>(n: &Note, selected: bool, folder: Option<Color>) -> Element<'a, Message> {
+fn note_row<'a>(
+    n:           &Note,
+    selected:    bool,
+    folder:      Option<Color>,
+    pinned_base: Color,
+    global_base: Color,
+    cur:         Option<&NotesFocus>,
+) -> Element<'a, Message> {
+    let ringed = cur == Some(&NotesFocus::Note(n.id));
     let label = if n.title.is_empty() { "Untitled".to_string() } else { n.title.clone() };
     let mut content = row![
         text("\u{1F5CE}").font(ICON_FONT).size(buttons::TEXT_SIZE), // 🗎 — a note, not a folder
@@ -1184,15 +1760,30 @@ fn note_row<'a>(n: &Note, selected: bool, folder: Option<Color>) -> Element<'a, 
         content = content.push(text("\u{1F588}").font(ICON_FONT).size(buttons::TEXT_SIZE));
     }
     content = content.push(text(label).font(UI_FONT).size(buttons::TEXT_SIZE));
+    // Spec notes wear a small chip so they stand out from plain notes.
+    if n.kind == NoteKind::Spec {
+        content = content.push(Space::with_width(Length::Fill));
+        content = content.push(
+            text("SPEC")
+                .font(UI_FONT)
+                .size(9)
+                .style(|t: &Theme| text::Style { color: Some(t.palette().primary) }),
+        );
+    }
 
     let btn = button(content)
         .on_press(Message::NotesSelected(n.id))
         .padding(buttons::PADDING)
-        .style(buttons::note_item(selected))
+        // The button's own color carries the scope: the user's (or theme's)
+        // pinned color for a project note, global color for a global one.
+        .style(buttons::note_item(
+            selected,
+            Some(if n.project.is_some() { pinned_base } else { global_base }),
+        ))
         .width(Length::Fill);
 
     let Some(folder) = folder else {
-        return btn.into();
+        return crate::ui::focus::highlight_themed(btn, ringed);
     };
 
     row![
@@ -1202,7 +1793,7 @@ fn note_row<'a>(n: &Note, selected: bool, folder: Option<Color>) -> Element<'a, 
                 border: Border { radius: 1.0.into(), ..Border::default() },
                 ..container::Style::default()
             }),
-        btn,
+        crate::ui::focus::highlight_themed(btn, ringed),
     ]
     .spacing(NOTE_INDENT - 2.0)
     .padding(padding::left(NOTE_INDENT))
@@ -1221,6 +1812,7 @@ fn category_header<'a>(
     collapsed: bool,
     count:     usize,
     folder:    Color,
+    cur:       Option<&NotesFocus>,
 ) -> Element<'a, Message> {
     let caret = if collapsed { "\u{25B8}" } else { "\u{25BE}" };   // ▸ / ▾
     let glyph = if collapsed { "\u{1F5C0}" } else { "\u{1F5C1}" }; // 🗀 / 🗁
@@ -1233,18 +1825,22 @@ fn category_header<'a>(
     ]
     .spacing(5)
     .align_y(Alignment::Center);
-    button(header)
-        .on_press(Message::NotesCategoryToggleCollapsed(key.to_string()))
-        .padding([5, 7])
-        .style(buttons::note_category(folder, collapsed))
-        .width(Length::Fill)
-        .into()
+    let ringed = cur == Some(&NotesFocus::Category(key.to_string()));
+    crate::ui::focus::highlight_themed(
+        button(header)
+            .on_press(Message::NotesCategoryToggleCollapsed(key.to_string()))
+            .padding([5, 7])
+            .style(buttons::note_category(folder, collapsed))
+            .width(Length::Fill),
+        ringed,
+    )
 }
 
 fn notes_editor<'a>(
     notes:   &'a NotesState,
     project: Option<&'a str>,
     folder:  Color,
+    cur:     Option<&NotesFocus>,
 ) -> Element<'a, Message> {
     // A conflict under review takes over the pane: the diff and the choice
     // matter more than whatever note happens to be selected behind it.
@@ -1283,23 +1879,32 @@ fn notes_editor<'a>(
     // the full width of the pane below them. The category picker rides on the
     // left of this row; the note actions sit on the right.
     let actions = row![
-        notes_category_row(notes, note, project, folder),
+        notes_category_row(notes, note, project, folder, cur),
         Space::new(Length::Fill, Length::Shrink),
-        with_tip(
-            button(text("\u{1F588}").font(ICON_FONT).size(14))
-                .on_press(Message::NotesPinToggled(id))
-                .padding(buttons::PADDING)
-                .style(pin_style),
-            pin_tip,
+        crate::ui::focus::highlight_themed(
+            with_tip(
+                button(text("\u{1F588}").font(ICON_FONT).size(14))
+                    .on_press(Message::NotesPinToggled(id))
+                    .padding(buttons::PADDING)
+                    .style(pin_style),
+                pin_tip,
+            ),
+            cur == Some(&NotesFocus::Pin),
         ),
-        button(text("→ Prompt").font(UI_FONT).size(buttons::TEXT_SIZE))
-            .on_press(Message::NotesPromptAgent)
-            .padding(buttons::PADDING)
-            .style(buttons::primary),
-        button(text("Delete").font(UI_FONT).size(buttons::TEXT_SIZE))
-            .on_press(Message::NotesDelete(id))
-            .padding(buttons::PADDING)
-            .style(buttons::danger),
+        crate::ui::focus::highlight_themed(
+            button(text("→ Prompt").font(UI_FONT).size(buttons::TEXT_SIZE))
+                .on_press(Message::NotesPromptAgent)
+                .padding(buttons::PADDING)
+                .style(buttons::primary),
+            cur == Some(&NotesFocus::Prompt),
+        ),
+        crate::ui::focus::highlight_themed(
+            button(text("Delete").font(UI_FONT).size(buttons::TEXT_SIZE))
+                .on_press(Message::NotesDelete(id))
+                .padding(buttons::PADDING)
+                .style(buttons::danger),
+            cur == Some(&NotesFocus::Delete),
+        ),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -1343,7 +1948,7 @@ fn notes_editor<'a>(
 
     column![
         header,
-        notes_format_bar(notes.view_mode),
+        notes_format_bar(notes.view_mode, cur),
         body,
     ]
     .spacing(8)
@@ -1478,6 +2083,7 @@ fn notes_category_row<'a>(
     note:    &Note,
     project: Option<&'a str>,
     folder:  Color,
+    cur:     Option<&NotesFocus>,
 ) -> Element<'a, Message> {
     let label = text("Category").font(UI_FONT).size(11);
 
@@ -1491,14 +2097,20 @@ fn notes_category_row<'a>(
         return row![
             label,
             input,
-            button(text("Add").font(UI_FONT).size(buttons::TEXT_SIZE))
-                .on_press(Message::NotesCategoryCommit)
-                .padding([4, 8])
-                .style(buttons::primary),
-            button(text("Cancel").font(UI_FONT).size(buttons::TEXT_SIZE))
-                .on_press(Message::NotesCategoryCancel)
-                .padding([4, 8])
-                .style(buttons::secondary),
+            crate::ui::focus::highlight_themed(
+                button(text("Add").font(UI_FONT).size(buttons::TEXT_SIZE))
+                    .on_press(Message::NotesCategoryCommit)
+                    .padding([4, 8])
+                    .style(buttons::primary),
+                cur == Some(&NotesFocus::CatAdd),
+            ),
+            crate::ui::focus::highlight_themed(
+                button(text("Cancel").font(UI_FONT).size(buttons::TEXT_SIZE))
+                    .on_press(Message::NotesCategoryCancel)
+                    .padding([4, 8])
+                    .style(buttons::secondary),
+                cur == Some(&NotesFocus::CatCancel),
+            ),
         ]
         .spacing(6)
         .align_y(Alignment::Center)
@@ -1515,34 +2127,42 @@ fn notes_category_row<'a>(
     options.extend(notes.categories_in(project).into_iter().map(CategoryChoice::Named));
     options.push(CategoryChoice::NewCategory);
 
-    pick_list(options, selected, Message::NotesCategorySelected)
-        .placeholder("Categorize")
-        .text_size(buttons::TEXT_SIZE)
-        .padding(buttons::PADDING)
-        .style(buttons::pick_list_note_category(note.category.is_some().then_some(folder)))
-        .into()
+    crate::ui::focus::highlight_themed(
+        pick_list(options, selected, Message::NotesCategorySelected)
+            .placeholder("Categorize")
+            .text_size(buttons::TEXT_SIZE)
+            .padding(buttons::PADDING)
+            .style(buttons::pick_list_note_category(note.category.is_some().then_some(folder))),
+        cur == Some(&NotesFocus::CatPick),
+    )
 }
 
 /// Markdown formatting toolbar shown above the note body editor, with the
 /// Edit / Split / Preview view-mode toggle on the right. Formatting buttons
 /// are hidden in Preview mode since there is no editor to apply them to.
-fn notes_format_bar<'a>(mode: NoteViewMode) -> Element<'a, Message> {
+fn notes_format_bar<'a>(mode: NoteViewMode, cur: Option<&NotesFocus>) -> Element<'a, Message> {
     let btn = |label: &'a str, tip: &'a str, fmt: NoteFormat| {
-        with_tip(
-            button(text(label).font(UI_FONT).size(buttons::TEXT_SIZE))
-                .on_press(Message::NotesFormat(fmt))
-                .padding([4, 8])
-                .style(buttons::secondary),
-            tip,
+        crate::ui::focus::highlight_themed(
+            with_tip(
+                button(text(label).font(UI_FONT).size(buttons::TEXT_SIZE))
+                    .on_press(Message::NotesFormat(fmt))
+                    .padding([4, 8])
+                    .style(buttons::secondary),
+                tip,
+            ),
+            cur == Some(&NotesFocus::Format(fmt)),
         )
     };
     let mode_btn = |label: &'a str, tip: &'a str, m: NoteViewMode| {
-        with_tip(
-            button(text(label).font(UI_FONT).size(buttons::TEXT_SIZE))
-                .on_press(Message::NotesViewMode(m))
-                .padding([4, 8])
-                .style(buttons::toggle(mode == m)),
-            tip,
+        crate::ui::focus::highlight_themed(
+            with_tip(
+                button(text(label).font(UI_FONT).size(buttons::TEXT_SIZE))
+                    .on_press(Message::NotesViewMode(m))
+                    .padding([4, 8])
+                    .style(buttons::toggle(mode == m)),
+                tip,
+            ),
+            cur == Some(&NotesFocus::ViewMode(m)),
         )
     };
 
@@ -1592,6 +2212,12 @@ fn notes_key_binding(
     use iced::keyboard::{key, Key};
     use text_editor::{Binding, Status};
 
+    // Global chords belong to the app — don't also act on them here (e.g.
+    // Ctrl+Shift+Enter answering an agent prompt must not add a newline).
+    if crate::app::is_app_chord(&kp.key, kp.modifiers) {
+        return None;
+    }
+
     // Tab indents rather than moving focus. The default binding drops it (it
     // arrives as the control character \t), so it would otherwise fall through
     // to the app-level Tab handler and reach a terminal.
@@ -1627,16 +2253,76 @@ fn notes_key_binding(
 
 // ── Terminals plugin ──────────────────────────────────────────────────────────
 
+/// One stop on the Terminals tab's keyboard focus ring, in visual (Tab) order:
+/// the left list (`New`, then each terminal row) first, then — when a terminal
+/// is selected — its detail header (Name field, Pin, Delete). The embedded
+/// terminal keeps its own PTY focus and is not a stop; it's entered by pressing
+/// Enter in the Name field (its `on_submit` → `TerminalPluginFocusTerminal`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TermFocus {
+    New,
+    Terminal(crate::terminal::TerminalId),
+    Name,
+    Pin,
+    Delete,
+}
+
+impl TermFocus {
+    /// The text-input id to focus when the ring lands here, or `None` for a
+    /// button (reached by blurring every field — see [`crate::ui::focus`]).
+    pub fn text_input_id(&self) -> Option<text_input::Id> {
+        matches!(self, TermFocus::Name)
+            .then(|| text_input::Id::new(TERMINAL_NAME_INPUT))
+    }
+
+    /// The message this stop activates on Enter/Space — the same one its control
+    /// uses. The Name field returns `None` (it handles its own keys; Enter there
+    /// focuses the terminal via the field's `on_submit`).
+    pub fn activate(&self, terms: &TerminalsState) -> Option<Message> {
+        match self {
+            TermFocus::New          => Some(Message::TerminalPluginNew),
+            TermFocus::Terminal(id) => Some(Message::TerminalPluginSelected(*id)),
+            TermFocus::Pin          => terms.selected.map(Message::TerminalPluginPinToggled),
+            TermFocus::Delete       => terms.selected.map(Message::TerminalPluginDelete),
+            TermFocus::Name         => None,
+        }
+    }
+}
+
+/// The Terminals tab's focus ring in visual (Tab) order. Must mirror exactly
+/// what [`terminals_list`] and [`terminal_body`] render — the list, then the
+/// selected terminal's header controls — or the highlight and the index disagree.
+pub fn terminals_focus_targets(terms: &TerminalsState) -> Vec<TermFocus> {
+    let mut v = vec![TermFocus::New];
+    for t in &terms.terminals {
+        v.push(TermFocus::Terminal(t.id));
+    }
+    // Detail header only when a terminal is selected and still present.
+    if terms.selected.and_then(|id| terms.terminal(id)).is_some() {
+        v.push(TermFocus::Name);
+        v.push(TermFocus::Pin);
+        v.push(TermFocus::Delete);
+    }
+    v
+}
+
 fn terminals_body(
     terms: &TerminalsState,
     font_scale: TerminalFontScale,
     show_containers: bool,
+    focus: Option<usize>,
 ) -> Element<'_, Message> {
+    // Resolve the ring index to the stop it points at, so each control can light
+    // exactly the one it owns.
+    let targets = terminals_focus_targets(terms);
+    let cur: Option<TermFocus> = focus.and_then(|i| targets.get(i).cloned());
+    let cur = cur.as_ref();
+
     row![
-        container(terminals_list(terms))
+        container(terminals_list(terms, cur))
             .width(Length::Fixed(160.0))
             .height(Length::Fill),
-        container(terminal_body(terms, font_scale, show_containers))
+        container(terminal_body(terms, font_scale, show_containers, cur))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding([0, 8]),
@@ -1646,12 +2332,16 @@ fn terminals_body(
     .into()
 }
 
-fn terminals_list(terms: &TerminalsState) -> Element<'_, Message> {
-    let new_btn = button(text("+ New").font(UI_FONT).size(buttons::TEXT_SIZE))
-        .on_press(Message::TerminalPluginNew)
-        .padding(buttons::PADDING)
-        .style(buttons::primary)
-        .width(Length::Fill);
+fn terminals_list<'a>(terms: &'a TerminalsState, cur: Option<&TermFocus>) -> Element<'a, Message> {
+    let new_btn = crate::ui::focus::highlight_themed_w(
+        button(text("+ New").font(UI_FONT).size(buttons::TEXT_SIZE))
+            .on_press(Message::TerminalPluginNew)
+            .padding(buttons::PADDING)
+            .style(buttons::primary)
+            .width(Length::Fill),
+        cur == Some(&TermFocus::New),
+        Length::Fill,
+    );
 
     let mut list = Column::new().spacing(2).width(Length::Fill);
     if terms.terminals.is_empty() {
@@ -1678,13 +2368,15 @@ fn terminals_list(terms: &TerminalsState) -> Element<'_, Message> {
             } else {
                 name_text.into()
             };
-            list = list.push(
+            list = list.push(crate::ui::focus::highlight_themed_w(
                 button(content)
                     .on_press(Message::TerminalPluginSelected(t.id))
                     .padding(buttons::PADDING)
                     .style(buttons::toggle(selected))
                     .width(Length::Fill),
-            );
+                cur == Some(&TermFocus::Terminal(t.id)),
+                Length::Fill,
+            ));
         }
     }
 
@@ -1713,11 +2405,12 @@ fn container_badge(t: &crate::terminals::PluginTerminal, show: bool) -> Element<
     .into()
 }
 
-fn terminal_body(
-    terms: &TerminalsState,
+fn terminal_body<'a>(
+    terms: &'a TerminalsState,
     font_scale: TerminalFontScale,
     show_containers: bool,
-) -> Element<'_, Message> {
+    cur: Option<&TermFocus>,
+) -> Element<'a, Message> {
     let Some(id) = terms.selected else {
         return container(
             text("Click + New to start a shell terminal in this session's working directory.")
@@ -1738,21 +2431,31 @@ fn terminal_body(
     let pin_glyph = "\u{1F588}";
     let pin_style = if t.pinned { buttons::primary } else { buttons::secondary };
     let header = row![
-        text_input("Name", &terms.name_input)
-            .id(text_input::Id::new(TERMINAL_NAME_INPUT))
-            .on_input(Message::TerminalPluginNameEdited)
-            .on_submit(Message::TerminalPluginFocusTerminal)
-            .size(14)
-            .width(Length::Fill),
+        crate::ui::focus::highlight_themed_w(
+            text_input("Name", &terms.name_input)
+                .id(text_input::Id::new(TERMINAL_NAME_INPUT))
+                .on_input(Message::TerminalPluginNameEdited)
+                .on_submit(Message::TerminalPluginFocusTerminal)
+                .size(14)
+                .width(Length::Fill),
+            cur == Some(&TermFocus::Name),
+            Length::Fill,
+        ),
         container_badge(t, show_containers),
-        button(text(pin_glyph).font(ICON_FONT).size(14))
-            .on_press(Message::TerminalPluginPinToggled(id))
-            .padding(buttons::PADDING)
-            .style(pin_style),
-        button(text("Delete").font(UI_FONT).size(buttons::TEXT_SIZE))
-            .on_press(Message::TerminalPluginDelete(id))
-            .padding(buttons::PADDING)
-            .style(buttons::danger),
+        crate::ui::focus::highlight_themed(
+            button(text(pin_glyph).font(ICON_FONT).size(14))
+                .on_press(Message::TerminalPluginPinToggled(id))
+                .padding(buttons::PADDING)
+                .style(pin_style),
+            cur == Some(&TermFocus::Pin),
+        ),
+        crate::ui::focus::highlight_themed(
+            button(text("Delete").font(UI_FONT).size(buttons::TEXT_SIZE))
+                .on_press(Message::TerminalPluginDelete(id))
+                .padding(buttons::PADDING)
+                .style(buttons::danger),
+            cur == Some(&TermFocus::Delete),
+        ),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -1798,5 +2501,101 @@ fn handle_bg(_theme: &Theme) -> container::Style {
         background: Some(Background::Color(Color::from_rgb8(55, 55, 68))),
         border:     Border { color: Color::TRANSPARENT, width: 0.0, radius: 0.0.into() },
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+    use crate::prefs::Prefs;
+
+    // The Alt+1…9 jump maps a digit onto ORDER, so its length and leading
+    // entries are a contract with that chord. Guard it here.
+    #[test]
+    fn section_order_matches_alt_digit_jump() {
+        assert_eq!(ProfileSection::ORDER.len(), 8);
+        assert_eq!(ProfileSection::ORDER[0], ProfileSection::Appearance);
+        assert_eq!(ProfileSection::ORDER[2], ProfileSection::Notes);
+        assert_eq!(ProfileSection::ORDER[7], ProfileSection::Privacy);
+        // BookStack is intentionally not in ORDER while its UI is hidden.
+        assert!(!ProfileSection::ORDER.contains(&ProfileSection::BookStack));
+    }
+
+    #[test]
+    fn controls_match_the_rendered_rows() {
+        let p = Prefs::default();
+        use ProfileControl as C;
+        assert_eq!(
+            section_controls(ProfileSection::Appearance, &p),
+            vec![C::Theme, C::Mode, C::FontSize, C::TermFont],
+        );
+        assert_eq!(
+            section_controls(ProfileSection::MoveHighlight, &p),
+            vec![C::FlashBrightness, C::FlashWidth, C::FlashSeconds],
+        );
+        assert_eq!(section_controls(ProfileSection::Notifications, &p), vec![C::Notifications]);
+        assert_eq!(section_controls(ProfileSection::Privacy, &p), vec![C::Telemetry]);
+        // Shell leads with the immutable toggle, then one control per ls flag.
+        assert_eq!(
+            section_controls(ProfileSection::Shell, &p).len(),
+            1 + crate::prefs::LS_FLAGS.len(),
+        );
+        // No ring for the text-only / read-only sections.
+        assert!(section_controls(ProfileSection::BookStack, &p).is_empty());
+        assert!(section_controls(ProfileSection::Shortcuts, &p).is_empty());
+    }
+
+    #[test]
+    fn ring_section_skips_sections_without_controls() {
+        let p = Prefs::default();
+        let mut open = std::collections::HashSet::new();
+        // Only a no-control section open → nothing for the ring to drive.
+        open.insert(ProfileSection::BookStack);
+        open.insert(ProfileSection::Shortcuts);
+        assert_eq!(ring_section(&open, &p), None);
+        // Add a real one → it becomes the ring section, in display order.
+        open.insert(ProfileSection::Privacy);
+        assert_eq!(ring_section(&open, &p), Some(ProfileSection::Privacy));
+        // Appearance sorts earlier in ORDER, so it wins when both are open.
+        open.insert(ProfileSection::Appearance);
+        assert_eq!(ring_section(&open, &p), Some(ProfileSection::Appearance));
+    }
+
+    fn term(id: crate::terminal::TerminalId, name: &str) -> crate::terminals::PluginTerminal {
+        crate::terminals::PluginTerminal {
+            id,
+            name: name.into(),
+            // /bin/true spawns and exits at once — we only read the id/name here,
+            // never the PTY, so the child lifecycle is irrelevant.
+            pane: crate::terminal::TerminalPane::spawn(id, "true", None).expect("spawn true"),
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn terminals_ring_lists_then_detail_when_selected() {
+        let mut terms = crate::terminals::TerminalsState::new();
+        terms.terminals.push(term(1, "a"));
+        terms.terminals.push(term(2, "b"));
+        // Nothing selected → the list only (New, then each terminal row).
+        assert_eq!(
+            terminals_focus_targets(&terms),
+            vec![TermFocus::New, TermFocus::Terminal(1), TermFocus::Terminal(2)],
+        );
+        // Select one → its header stops follow the list.
+        terms.selected = Some(1);
+        assert_eq!(
+            terminals_focus_targets(&terms),
+            vec![
+                TermFocus::New, TermFocus::Terminal(1), TermFocus::Terminal(2),
+                TermFocus::Name, TermFocus::Pin, TermFocus::Delete,
+            ],
+        );
+        // A selection pointing at a gone terminal shows no detail stops.
+        terms.selected = Some(99);
+        assert_eq!(
+            terminals_focus_targets(&terms),
+            vec![TermFocus::New, TermFocus::Terminal(1), TermFocus::Terminal(2)],
+        );
     }
 }

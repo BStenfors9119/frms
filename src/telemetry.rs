@@ -214,7 +214,9 @@ fn describe(event: &Event) -> (&'static str, serde_json::Value) {
 /// stays out of the argv / `/proc`. All failures are ignored — telemetry must
 /// never affect the app.
 fn post(url: &str, body: &str) {
-    let child = Command::new("curl")
+    let (prog, lead) = crate::port::spawn::host("curl");
+    let child = Command::new(&prog)
+        .args(&lead)
         .arg("-sS")
         .arg("-m").arg(HTTP_TIMEOUT_SECS.to_string())
         .arg("-X").arg("POST")

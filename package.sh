@@ -188,6 +188,13 @@ Categories=Development;IDE;
 StartupWMClass=frms
 EOF
 
+# AppStream MetaInfo — what software centres (GNOME Software, COSMIC Store)
+# read to list frms as an installable app. The repo turns this into catalog
+# metadata with `appstreamcli compose` (see _package/setup-dnf-repo.sh).
+install -Dm644 \
+    "$SCRIPT_DIR/_package/frms/usr/share/metainfo/com.sodapopsystems.frms.metainfo.xml" \
+    "$STAGE/usr/share/metainfo/com.sodapopsystems.frms.metainfo.xml"
+
 # Ship the Claude Code setup helper as `frms-setup-claude`. Build/agent panes
 # need the npm-distributed `claude` CLI, which a distro package can't pull in;
 # this one-shot command installs Node.js/npm + Claude Code and offers sign-in.
@@ -263,6 +270,7 @@ cp -a %{stageroot}/usr %{buildroot}/
 /usr/bin/frms-setup-cloud-sql-proxy
 /usr/share/applications/frms.desktop
 /usr/share/icons/hicolor/256x256/apps/frms.png
+/usr/share/metainfo/com.sodapopsystems.frms.metainfo.xml
 
 %post
 command -v update-desktop-database >/dev/null 2>&1 && \
@@ -414,13 +422,49 @@ deploy_dnf() {
     local rpmname; rpmname="$(basename "$rpm")"
     sshpass -p "$pass" scp -o StrictHostKeyChecking=accept-new "$rpm" \
         "$user@$server:/tmp/$rpmname"
+    # Regenerate with the AppStream-aware helper (installed by setup-dnf-repo.sh)
+    # so software centres keep seeing frms; fall back to bare createrepo_c on a
+    # box where the helper isn't installed yet. createrepo_c rewrites repomd.xml,
+    # so the AppStream catalog must be (re)injected on every deploy — which the
+    # helper does.
     sshpass -p "$pass" ssh -o StrictHostKeyChecking=accept-new "$user@$server" \
         "echo '${pass}' | sudo -S sh -c 'cp /tmp/$rpmname $remote_dir/ && \
          chown spuser:spuser $remote_dir/$rpmname && \
          rm /tmp/$rpmname && \
-         sudo -u spuser createrepo_c --update $remote_dir'"
-    echo "  ✓ uploaded + repodata updated"
-    echo "  repo: http://$server:8090/frms/"
+         if command -v frms-dnf-regen >/dev/null 2>&1; then \
+             sudo -u spuser env FRMS_DNF_REPO_DIR=$remote_dir frms-dnf-regen; \
+         else \
+             sudo -u spuser createrepo_c --update $remote_dir; \
+         fi'"
+    echo "  ✓ uploaded + repodata/AppStream updated"
+
+    # ── Also (re)build + host the release RPM, installer, and repo file ──
+    # The release RPM is hosted at the web ROOT (served at /frms-release.rpm),
+    # NOT inside the repo dir, so createrepo_c doesn't index it and the
+    # AppStream regen helper's "newest .rpm" pick can't mistake it for the app.
+    # The installer + repo file live under the repo dir (served at /frms/...).
+    local docroot; docroot="$(dirname "$remote_dir")"
+    if bash "$SCRIPT_DIR/_tooling/build-frms-release-rpm.sh" >/dev/null 2>&1; then
+        sshpass -p "$pass" scp -o StrictHostKeyChecking=accept-new \
+            "$DIST/latest/frms-release.rpm" \
+            "$SCRIPT_DIR/_tooling/frms-install.sh" \
+            "$SCRIPT_DIR/_tooling/frms.repo" \
+            "$user@$server:/tmp/"
+        sshpass -p "$pass" ssh -o StrictHostKeyChecking=accept-new "$user@$server" \
+            "echo '${pass}' | sudo -S sh -c '\
+             cp /tmp/frms-release.rpm $docroot/ && \
+             cp /tmp/frms-install.sh /tmp/frms.repo $remote_dir/ && \
+             chown spuser:spuser $docroot/frms-release.rpm $remote_dir/frms-install.sh $remote_dir/frms.repo && \
+             chmod 0644 $docroot/frms-release.rpm $remote_dir/frms-install.sh $remote_dir/frms.repo && \
+             rm -f /tmp/frms-release.rpm /tmp/frms-install.sh /tmp/frms.repo'"
+        echo "  ✓ hosted frms-release.rpm + installer + frms.repo"
+    else
+        echo "  ⚠ release-rpm build skipped (rpmbuild unavailable in this env)"
+    fi
+
+    echo "  repo:    http://$server:8090/frms/"
+    echo "  install: sudo dnf install -y https://dnf.sodapopsystems.com/frms-release.rpm && sudo dnf install -y frms"
+    echo "  (Fedora Silverblue / atomic: use ./install.sh instead — ~/.local, no rpm-ostree)"
 }
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -2,6 +2,7 @@
 //! name and modified date. Picking a result opens it in the editor, the same
 //! as clicking it in the file browser.
 
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
@@ -10,37 +11,117 @@ use iced::widget::{button, column, container, pick_list, row, scrollable, text, 
 use crate::app::Message;
 use crate::docs::{self, DateFilter, Doc, DocsState, SortBy};
 use crate::fonts::{ICON_FONT, RESET_FONT, UI_FONT};
-use crate::ui::{buttons, with_tip};
+use crate::ui::{buttons, focus, with_tip};
 
 /// Widget id for the Docs search field, so the Ctrl+Shift+S chord can drop the
 /// caret straight into it rather than leaving the user to click.
 pub const DOCS_SEARCH_INPUT: &str = "docs-search-input";
 
-pub fn view<'a>(docs: &'a DocsState, folder: Color) -> Element<'a, Message> {
+/// One stop on the Docs tab's keyboard focus ring, in visual (Tab) order — the
+/// search field, the two filter pick-lists, the conditional Clear, Refresh, then
+/// the result rows top-to-bottom. Rows are keyed by their path (stable across a
+/// re-filter), the way [`crate::ui::plugin_panel::NotesFocus::Note`] keys by id.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DocsFocus {
+    Search,
+    Date,
+    Sort,
+    Clear,
+    Refresh,
+    Doc(PathBuf),
+}
+
+impl DocsFocus {
+    /// The text-input id to focus when the ring lands here, or `None` for a
+    /// button/pick-list (reached by blurring every field — see [`crate::ui::focus`]).
+    pub fn text_input_id(&self) -> Option<text_input::Id> {
+        matches!(self, DocsFocus::Search)
+            .then(|| text_input::Id::new(DOCS_SEARCH_INPUT))
+    }
+
+    /// The message this stop activates on Enter/Space — the same one its control
+    /// uses. The search field and the two pick-lists return `None`: the field
+    /// handles its own keys, and the pick-lists can't be key-opened, so the app
+    /// cycles them to their next option instead (see the `DocsFocusActivate`
+    /// handler), mirroring the Notes category pick-list.
+    pub fn activate(&self) -> Option<Message> {
+        match self {
+            DocsFocus::Clear   => Some(Message::DocsClearFilters),
+            DocsFocus::Refresh => Some(Message::DocsRefresh),
+            DocsFocus::Doc(p)  => Some(Message::OpenFile(p.clone())),
+            DocsFocus::Search | DocsFocus::Date | DocsFocus::Sort => None,
+        }
+    }
+}
+
+/// The Docs tab's focus ring in visual (Tab) order. Must mirror exactly what
+/// [`view`] renders — the controls row, then the result rows in DOC_DIRS-grouped
+/// order — or the highlight and the index disagree. `now` must be the same clock
+/// reading the view filters against, so the two see the same result set.
+pub fn focus_targets(docs: &DocsState, now: SystemTime) -> Vec<DocsFocus> {
+    let mut v = vec![DocsFocus::Search, DocsFocus::Date, DocsFocus::Sort];
+    if docs.is_filtered() {
+        v.push(DocsFocus::Clear);
+    }
+    v.push(DocsFocus::Refresh);
+
+    // Mirror `results_list`'s grouping: DOC_DIRS order, results within each.
+    let results = docs.results(now);
+    for dir in docs::DOC_DIRS {
+        for d in results.iter().filter(|d| d.root == *dir) {
+            v.push(DocsFocus::Doc(d.path.clone()));
+        }
+    }
+    v
+}
+
+pub fn view<'a>(
+    docs:   &'a DocsState,
+    folder: Color,
+    focus:  Option<usize>,
+) -> Element<'a, Message> {
     // One `now` for the whole render: filtering and every age label then agree,
     // instead of each row asking the clock and disagreeing at a boundary.
     let now = SystemTime::now();
     let results = docs.results(now);
 
-    let search = text_input("Search documents by name…", &docs.query)
-        .id(text_input::Id::new(DOCS_SEARCH_INPUT))
-        .on_input(Message::DocsQueryChanged)
-        .size(14)
-        .width(Length::Fill);
+    // Resolve the ring index to the stop it points at, so each control can light
+    // exactly the one it owns.
+    let targets = focus_targets(docs, now);
+    let cur: Option<DocsFocus> = focus.and_then(|i| targets.get(i).cloned());
+    let cur = cur.as_ref();
 
-    let date_picker = pick_list(DateFilter::ALL, Some(docs.date), Message::DocsDateChanged)
-        .text_size(buttons::TEXT_SIZE)
-        .padding(buttons::PADDING);
-    let sort_picker = pick_list(SortBy::ALL, Some(docs.sort), Message::DocsSortChanged)
-        .text_size(buttons::TEXT_SIZE)
-        .padding(buttons::PADDING);
+    let search = crate::ui::focus::highlight_themed(
+        text_input("Search documents by name…", &docs.query)
+            .id(text_input::Id::new(DOCS_SEARCH_INPUT))
+            .on_input(Message::DocsQueryChanged)
+            .size(14)
+            .width(Length::Fill),
+        cur == Some(&DocsFocus::Search),
+    );
 
-    let refresh = with_tip(
-        button(text("\u{21BB}").font(RESET_FONT).size(13)) // ↻ — RESET_FONT, not ICON_FONT (no Arrows)
-            .on_press(Message::DocsRefresh)
-            .padding(buttons::PADDING)
-            .style(buttons::secondary),
-        "Rescan _specs and _docs",
+    let date_picker = focus::highlight_themed(
+        pick_list(DateFilter::ALL, Some(docs.date), Message::DocsDateChanged)
+            .text_size(buttons::TEXT_SIZE)
+            .padding(buttons::PADDING),
+        cur == Some(&DocsFocus::Date),
+    );
+    let sort_picker = focus::highlight_themed(
+        pick_list(SortBy::ALL, Some(docs.sort), Message::DocsSortChanged)
+            .text_size(buttons::TEXT_SIZE)
+            .padding(buttons::PADDING),
+        cur == Some(&DocsFocus::Sort),
+    );
+
+    let refresh = focus::highlight_themed(
+        with_tip(
+            button(text("\u{21BB}").font(RESET_FONT).size(13)) // ↻ — RESET_FONT, not ICON_FONT (no Arrows)
+                .on_press(Message::DocsRefresh)
+                .padding(buttons::PADDING)
+                .style(buttons::secondary),
+            "Rescan _specs and _docs",
+        ),
+        cur == Some(&DocsFocus::Refresh),
     );
 
     // The controls row wraps a lot into a narrow dock, so "Clear" only appears
@@ -49,12 +130,13 @@ pub fn view<'a>(docs: &'a DocsState, folder: Color) -> Element<'a, Message> {
         .spacing(6)
         .align_y(Alignment::Center);
     if docs.is_filtered() {
-        controls = controls.push(
+        controls = controls.push(focus::highlight_themed(
             button(text("Clear").font(UI_FONT).size(buttons::TEXT_SIZE))
                 .on_press(Message::DocsClearFilters)
                 .padding(buttons::PADDING)
                 .style(buttons::secondary),
-        );
+            cur == Some(&DocsFocus::Clear),
+        ));
     }
     controls = controls
         .push(Space::new(Length::Fill, Length::Shrink))
@@ -80,7 +162,7 @@ pub fn view<'a>(docs: &'a DocsState, folder: Color) -> Element<'a, Message> {
         );
     }
 
-    body.push(scrollable(results_list(docs, &results, now, folder)).height(Length::Fill))
+    body.push(scrollable(results_list(docs, &results, now, folder, cur)).height(Length::Fill))
         .height(Length::Fill)
         .into()
 }
@@ -103,6 +185,7 @@ fn results_list<'a>(
     results: &[&'a Doc],
     now:     SystemTime,
     folder:  Color,
+    cur:     Option<&DocsFocus>,
 ) -> Element<'a, Message> {
     if results.is_empty() {
         return empty_state(docs);
@@ -125,7 +208,7 @@ fn results_list<'a>(
             list = list.push(group_header(dir, group.len(), folder));
         }
         for d in group {
-            list = list.push(doc_row(d, now));
+            list = list.push(doc_row(d, now, cur));
         }
     }
 
@@ -138,7 +221,7 @@ fn results_list<'a>(
 
 /// One result: the file name over its project-relative path, with the age on
 /// the right. Clicking opens it in the editor.
-fn doc_row<'a>(doc: &Doc, now: SystemTime) -> Element<'a, Message> {
+fn doc_row<'a>(doc: &Doc, now: SystemTime, cur: Option<&DocsFocus>) -> Element<'a, Message> {
     let name = text(doc.name.clone()).font(UI_FONT).size(buttons::TEXT_SIZE);
     // The relative path is the disambiguator when two folders hold a `README.md`,
     // so it rides under every row — muted, since it's reference not label.
@@ -163,12 +246,14 @@ fn doc_row<'a>(doc: &Doc, now: SystemTime) -> Element<'a, Message> {
     .spacing(6)
     .align_y(Alignment::Center);
 
-    button(content)
-        .on_press(Message::OpenFile(doc.path.clone()))
-        .padding(buttons::PADDING)
-        .style(buttons::note_item(false))
-        .width(Length::Fill)
-        .into()
+    focus::highlight_themed(
+        button(content)
+            .on_press(Message::OpenFile(doc.path.clone()))
+            .padding(buttons::PADDING)
+            .style(buttons::note_item(false, None))
+            .width(Length::Fill),
+        cur == Some(&DocsFocus::Doc(doc.path.clone())),
+    )
 }
 
 /// Folder heading above each doc root's results, styled like the notes list's
@@ -215,4 +300,46 @@ fn empty_state<'a>(docs: &'a DocsState) -> Element<'a, Message> {
         .padding(16)
         .width(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(name: &str, root: &'static str) -> Doc {
+        Doc {
+            name: name.into(),
+            path: PathBuf::from("/p").join(root).join(name),
+            rel:  format!("{root}/{name}"),
+            root,
+            modified: None,
+        }
+    }
+
+    fn state(docs: Vec<Doc>) -> DocsState {
+        DocsState { docs, ..DocsState::default() }
+    }
+
+    #[test]
+    fn controls_then_rows_in_doc_dirs_order() {
+        let s = state(vec![doc("b.md", "_docs"), doc("a.md", "_specs")]);
+        let t = focus_targets(&s, SystemTime::now());
+        assert_eq!(&t[..3], &[DocsFocus::Search, DocsFocus::Date, DocsFocus::Sort]);
+        // Nothing filtered → no Clear; Refresh follows the pickers.
+        assert_eq!(t[3], DocsFocus::Refresh);
+        // Rows grouped _specs before _docs (DOC_DIRS order).
+        assert_eq!(t[4], DocsFocus::Doc(PathBuf::from("/p/_specs/a.md")));
+        assert_eq!(t[5], DocsFocus::Doc(PathBuf::from("/p/_docs/b.md")));
+    }
+
+    #[test]
+    fn clear_stop_appears_only_when_filtered() {
+        let mut s = state(vec![]);
+        let now = SystemTime::now();
+        assert!(!focus_targets(&s, now).contains(&DocsFocus::Clear));
+        s.query = "x".into();
+        // Clear slots in between the Sort picker and Refresh.
+        assert_eq!(focus_targets(&s, now)[3], DocsFocus::Clear);
+        assert_eq!(focus_targets(&s, now)[4], DocsFocus::Refresh);
+    }
 }
